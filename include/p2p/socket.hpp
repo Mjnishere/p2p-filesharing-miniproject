@@ -1,0 +1,46 @@
+#pragma once
+// RAII wrapper around a POSIX socket file descriptor + TCP helpers.
+
+#include <cstdint>
+#include <string>
+
+namespace p2p {
+
+// [OOP] RAII: the constructor takes ownership of a file descriptor and the
+// destructor closes it, so sockets can never leak, even on exceptions.
+// [OS] A socket is just a file descriptor (an int index into the kernel's
+// per-process fd table); close() releases the kernel resource.
+class Socket {
+public:
+    Socket() = default;
+    explicit Socket(int fd) : fd_(fd) {}
+    ~Socket();
+
+    // [OOP] Move-only: copying would mean two objects closing the same fd.
+    Socket(const Socket&) = delete;
+    Socket& operator=(const Socket&) = delete;
+    Socket(Socket&& other) noexcept;
+    Socket& operator=(Socket&& other) noexcept;
+
+    int fd() const { return fd_; }
+    bool valid() const { return fd_ >= 0; }
+    void close();
+
+private:
+    int fd_ = -1;
+};
+
+// [CN] Create a listening TCP socket bound to 0.0.0.0:port.
+// Pass port 0 to let the kernel choose a free port (useful in tests).
+Socket tcp_listen(std::uint16_t port, int backlog = 16);
+
+// [CN] Block until a client connects; returns the new connected socket.
+Socket tcp_accept(const Socket& listener);
+
+// [CN] Connect to host:port (host may be a name like "localhost" or an IP).
+Socket tcp_connect(const std::string& host, std::uint16_t port);
+
+// Return the local port a socket is bound to (after tcp_listen with port 0).
+std::uint16_t local_port(const Socket& s);
+
+}  // namespace p2p

@@ -124,4 +124,20 @@ std::string Sha256::to_hex(const Sha256Digest& d) {
     return out;
 }
 
+bool Sha256::from_hex(const std::string& hex, Sha256Digest& out) {
+    if (hex.size() != 64) return false;
+    auto value = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (std::size_t i = 0; i < 32; ++i) {
+        const int hi = value(hex[2 * i]), lo = value(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = static_cast<std::uint8_t>(hi * 16 + lo);
+    }
+    return true;
+}
+
 }  // namespace p2p

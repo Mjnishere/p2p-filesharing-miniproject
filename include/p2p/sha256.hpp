@@ -28,6 +28,8 @@ public:
     static Sha256Digest hash(const std::string& data);
     // 64-character lowercase hex form of a digest.
     static std::string to_hex(const Sha256Digest& d);
+    // Parse 64 hex characters back into a digest. Returns false if invalid.
+    static bool from_hex(const std::string& hex, Sha256Digest& out);
 
 private:
     void reset();

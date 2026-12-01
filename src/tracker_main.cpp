@@ -28,6 +28,7 @@ const char* message_name(const std::string& req) {
         case p2p::TrackerMessage::List: return "LIST";
         case p2p::TrackerMessage::Lookup: return "LOOKUP";
         case p2p::TrackerMessage::Peers: return "PEERS";
+        case p2p::TrackerMessage::Leave: return "LEAVE";
     }
     return "UNKNOWN";
 }

@@ -28,6 +28,8 @@ add_library(p2p_core
   src/bitfield.cpp
   src/metainfo.cpp
   src/piece_transfer.cpp
+  src/download_state.cpp
+  src/parallel_download.cpp
   src/wire.cpp
   src/tcp_service.cpp
   src/tracker.cpp
@@ -95,6 +97,10 @@ add_test(NAME wire COMMAND test_wire)
 add_executable(test_tracker tests/test_tracker.cpp)
 target_link_libraries(test_tracker PRIVATE p2p_core Threads::Threads)
 add_test(NAME tracker COMMAND test_tracker)
+
+add_executable(test_parallel tests/test_parallel.cpp)
+target_link_libraries(test_parallel PRIVATE p2p_core Threads::Threads)
+add_test(NAME parallel COMMAND test_parallel)
 
 add_executable(test_network tests/test_network.cpp)
 target_link_libraries(test_network PRIVATE p2p_core Threads::Threads)

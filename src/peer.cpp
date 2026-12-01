@@ -76,14 +76,21 @@ void Peer::start() {
     announcer_ = std::thread([this] { announce_loop(); });
 }
 
-void Peer::stop() {
+void Peer::stop(bool send_leave) {
     if (!started_) return;
     {
         std::lock_guard<std::mutex> lock(announce_mu_);
         stopping_ = true;
     }
     announce_cv_.notify_all();
-    if (announcer_.joinable()) announcer_.join();
+    if (announcer_.joinable()) announcer_.join();  // no announce can race the LEAVE
+    if (send_leave) {
+        try {
+            tracker_leave(cfg_.tracker, peer_id_);
+        } catch (const std::exception&) {
+            // Tracker down: it will forget us after 90 s anyway.
+        }
+    }
     service_.stop();
     started_ = false;
 }
@@ -147,54 +154,49 @@ GetResult Peer::get(const std::string& query) {
                   holders.end());
     if (holders.empty()) throw std::runtime_error("no other peer is sharing " + wanted.name);
 
-    // [DAA] Random order spreads downloads over all seeders instead of
-    // everyone hammering the first one in the list.
+    // [DAA] Random order spreads load: different downloaders start with
+    // different seeders instead of all hammering the first one listed.
     std::shuffle(holders.begin(), holders.end(), std::mt19937(std::random_device{}()));
 
+    // 1) GET_META from the first holder that answers.
+    Metainfo meta;
+    bool have_meta = false;
     std::string last_error;
-    for (const PeerAddress& src : holders) {
-        const std::string where = src.ip + ":" + std::to_string(src.port);
+    for (const PeerAddress& h : holders) {
         try {
-            say("Connecting to peer " + where + " ...");
-            Socket conn = tcp_connect(src.ip, src.port);
+            Socket conn = tcp_connect(h.ip, h.port);
             set_timeouts(conn, 15);
-            Metainfo meta = fetch_metainfo(conn, wanted.file_id);  // GET_META
-            if (fs::exists(cfg_.folder / meta.name))
-                throw std::invalid_argument("a different file named \"" + meta.name +
-                                            "\" already exists in " + cfg_.folder.string());
-            say("Downloading " + meta.name + " (" + std::to_string(meta.size) + " bytes, " +
-                std::to_string(meta.piece_count()) + " pieces) from " + where);
-
-            const std::uint32_t total = meta.piece_count();
-            const std::uint32_t step = std::max<std::uint32_t>(1, total / 10);
-            std::uint32_t done = 0;
-            DownloadOptions opt;
-            opt.on_event = [&](const PieceEvent& e) {
-                if (e.kind == PieceEvent::Kind::ResumeVerified || e.kind == PieceEvent::Kind::Downloaded) {
-                    ++done;
-                    if (done % step == 0 || done == total)
-                        say("  " + std::to_string(done) + "/" + std::to_string(total) + " pieces");
-                } else if (e.kind == PieceEvent::Kind::HashMismatch) {
-                    say("  piece " + std::to_string(e.index) + " failed its hash check, retrying");
-                }
-            };
-            PieceDownloadResult stats = download_pieces(conn, meta, cfg_.folder, opt);
-
-            // Done and verified: become a seeder for this file too.
-            save_metainfo(meta, cfg_.folder / (meta.name + ".meta"));
-            const FileInfo info = to_file_info(meta);
-            files_.add_file(stats.saved_path, std::move(meta));
-            announce_now();
-            return GetResult{info, stats.saved_path, src, stats};
-        } catch (const std::invalid_argument&) {
-            throw;  // our side refuses (unsafe name / would overwrite): no point retrying
+            meta = fetch_metainfo(conn, wanted.file_id);
+            have_meta = true;
+            break;
         } catch (const std::exception& e) {
-            last_error = where + ": " + e.what();
-            say("  peer " + where + " failed: " + e.what() + " (progress is kept)");
+            last_error = h.ip + ":" + std::to_string(h.port) + ": " + e.what();
         }
     }
-    throw std::runtime_error("could not download " + wanted.name + " from any peer (last error: " +
-                             last_error + ")");
+    if (!have_meta) throw std::runtime_error("no peer sent the .meta (last error: " + last_error + ")");
+    if (fs::exists(cfg_.folder / meta.name))
+        throw std::invalid_argument("a different file named \"" + meta.name + "\" already exists in " +
+                                    cfg_.folder.string());
+
+    // 2) Pieces from up to max_parallel_peers holders at the same time.
+    std::vector<PeerEndpoint> sources;
+    for (const PeerAddress& h : holders) sources.push_back({h.ip, h.port});
+    say("Downloading " + meta.name + " (" + std::to_string(meta.size) + " bytes, " +
+        std::to_string(meta.piece_count()) + " pieces) from " +
+        std::to_string(std::min(sources.size(), cfg_.max_parallel_peers)) + " of " +
+        std::to_string(sources.size()) + " peer(s)");
+    ParallelOptions opt;
+    opt.max_peers = cfg_.max_parallel_peers;
+    opt.on_event = cfg_.on_progress;
+    ParallelResult stats = download_parallel(meta, sources, cfg_.folder, opt);
+
+    // 3) Done and verified: become a seeder for this file too.
+    save_metainfo(meta, cfg_.folder / (meta.name + ".meta"));
+    const FileInfo info = to_file_info(meta);
+    const fs::path path = stats.saved_path;
+    files_.add_file(path, std::move(meta));
+    announce_now();
+    return GetResult{info, path, std::move(stats)};
 }
 
 }  // namespace p2p

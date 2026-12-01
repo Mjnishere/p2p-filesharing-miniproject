@@ -22,10 +22,13 @@
 
 namespace {
 
-std::mutex g_out_mu;  // the announce thread prints too
+std::mutex g_out_mu;  // the announce thread and download workers print too
+bool g_stdout_tty = false;
+bool g_progress_open = false;  // a "\r" progress line is on screen (tty only)
 
 void out(const std::string& line) {
     std::lock_guard<std::mutex> lock(g_out_mu);
+    if (g_progress_open) { std::cout << "\n"; g_progress_open = false; }
     std::cout << line << std::endl;  // endl flushes: logs stay readable when piped
 }
 
@@ -37,6 +40,49 @@ std::string human_size(std::uint64_t bytes) {
     std::ostringstream s;
     s << std::fixed << std::setprecision(u == 0 ? 0 : 1) << v << " " << units[u];
     return s.str();
+}
+
+void out_line_locked(const std::string& line) {
+    if (g_progress_open) { std::cout << "\n"; g_progress_open = false; }
+    std::cout << line << std::endl;
+}
+
+// One line per received piece: which peer sent it, and the average speed.
+// On a terminal the line is redrawn in place; in a log, every piece gets a line.
+void on_progress(const p2p::ParallelEvent& e) {
+    using K = p2p::ParallelEvent::Kind;
+    std::lock_guard<std::mutex> lock(g_out_mu);
+    switch (e.kind) {
+        case K::PieceDone: {
+            std::ostringstream s;
+            const int pct = e.total ? static_cast<int>(100.0 * e.done / e.total) : 100;
+            s << "[" << std::setw(5) << e.done << "/" << e.total << "] " << std::setw(3) << pct
+              << "%  piece " << std::setw(5) << e.index << " from " << std::left << std::setw(21)
+              << e.peer << std::right << human_size(static_cast<std::uint64_t>(e.bytes_per_second)) << "/s";
+            if (g_stdout_tty) {
+                std::cout << "\r\033[K" << s.str() << std::flush;
+                g_progress_open = true;
+            } else {
+                std::cout << s.str() << std::endl;
+            }
+            break;
+        }
+        case K::BadPiece:
+            out_line_locked("  piece " + std::to_string(e.index) + " from " + e.peer +
+                            " FAILED its SHA-256 check -> back in the queue");
+            break;
+        case K::PeerFailed:
+            out_line_locked("  peer " + e.peer + " dropped: " + e.detail);
+            break;
+        case K::PeerStarted:
+            out_line_locked("  downloading from " + e.peer);
+            break;
+        case K::ResumeCorrupt:
+            out_line_locked("  piece " + std::to_string(e.index) + " on disk is damaged, will re-download");
+            break;
+        case K::ResumeVerified:
+            break;  // summarised at the end
+    }
 }
 
 void print_help() {
@@ -94,6 +140,8 @@ int main(int argc, char** argv) {
         }
     }
     cfg.log = out;
+    cfg.on_progress = on_progress;
+    g_stdout_tty = ::isatty(STDOUT_FILENO) != 0;
 
     try {
         p2p::Peer peer(cfg);
@@ -127,10 +175,18 @@ int main(int argc, char** argv) {
                 } else if (cmd == "list") cmd_list(peer);
                 else if (cmd == "get" && !arg.empty()) {
                     const p2p::GetResult r = peer.get(arg);
-                    out("Saved to " + r.path.string() + " (" + std::to_string(r.stats.pieces_downloaded) +
-                        " pieces downloaded, " + std::to_string(r.stats.pieces_resumed) +
-                        " resumed) from " + r.source.ip + ":" + std::to_string(r.source.port) +
-                        ". Now seeding it.");
+                    const auto& st = r.stats;
+                    std::ostringstream s;
+                    s << "Saved to " << r.path.string() << ": " << st.pieces_downloaded << " pieces in "
+                      << std::fixed << std::setprecision(2) << st.seconds << " s ("
+                      << human_size(st.seconds > 0 ? static_cast<std::uint64_t>(st.bytes_downloaded / st.seconds) : 0)
+                      << "/s)";
+                    if (st.pieces_resumed) s << ", " << st.pieces_resumed << " resumed from disk";
+                    if (st.bad_pieces) s << ", " << st.bad_pieces << " bad piece(s) rejected";
+                    s << "\n  pieces per peer:";
+                    for (const auto& kv : st.pieces_per_peer) s << "  " << kv.first << " = " << kv.second;
+                    s << "\nNow seeding it.";
+                    out(s.str());
                 } else if (cmd == "peers") cmd_peers(peer);
                 else out("Unknown command or missing argument. Type 'help'.");
             } catch (const std::exception& e) {

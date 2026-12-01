@@ -2,8 +2,9 @@
 # demo_local.sh: 1 tracker + 3 peers on this machine, each peer with its
 # own port and folder.
 #
-#   scripts/demo_local.sh       automatic scenario: share, list, get, a peer
-#                               leaves, another peer still gets the file;
+#   scripts/demo_local.sh       automatic scenario: A shares, B downloads from
+#                               A, C downloads from A and B IN PARALLEL, A quits
+#                               (LEAVE) and vanishes from the tracker at once;
 #                               checks every copy's SHA-256, then stops all.
 #   scripts/demo_local.sh -i    same setup, then YOU drive peer C at a prompt.
 #
@@ -44,6 +45,18 @@ wait_for() {
     exit 1
 }
 
+# Wait until pattern $2 appears at least $3 times in log file $1.
+wait_for_count() {
+    local i
+    for i in $(seq 1 150); do
+        [ "$(grep -c -- "$2" "$1" 2>/dev/null || true)" -ge "$3" ] && return 0
+        sleep 0.1
+    done
+    echo "Timed out waiting for $3 x \"$2\" in $1"
+    tail -20 "$1" || true
+    exit 1
+}
+
 sha() {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
     else shasum -a 256 "$1" | cut -d' ' -f1; fi
@@ -65,8 +78,8 @@ cmake --build "$BIN" --target tracker peer -j >/dev/null
 step "Setting up $DEMO"
 rm -rf "$DEMO"
 mkdir -p "$DEMO/peerA" "$DEMO/peerB" "$DEMO/peerC"
-head -c 3000000 /dev/urandom > "$DEMO/sample.bin"   # 3 MB = 12 pieces
-echo "Created sample.bin (3 MB) outside every peer's folder"
+head -c 8000000 /dev/urandom > "$DEMO/sample.bin"   # 8 MB = 31 pieces
+echo "Created sample.bin (8 MB) outside every peer's folder"
 
 step "Starting tracker on port $TRACKER_PORT"
 "$BIN/tracker" "$TRACKER_PORT" > "$DEMO/tracker.log" 2>&1 &
@@ -117,15 +130,19 @@ wait_for "$DEMO/peerC.log" "Type 'help'"
 cmd 5 "peers"
 wait_for "$DEMO/peerC.log" "LAST SEEN"
 
-step "Peer A quits (the tracker still lists it until 90 s pass)"
-cmd 3 "quit"
-wait_for "$DEMO/peerA.log" "Stopping peer"
-
-step "Peer C: get sample.bin (A is gone, so it must come from B)"
+step "Peer C: get sample.bin from A and B at the same time"
 cmd 5 "get sample.bin"
 wait_for "$DEMO/peerC.log" "Saved to"
+grep -A1 "Saved to" "$DEMO/peerC.log"
 cmd 5 "list"
 wait_for "$DEMO/peerC.log" "you have it"
+
+step "Peer A quits: it sends LEAVE, so the tracker forgets it immediately"
+cmd 3 "quit"
+wait_for "$DEMO/tracker.log" "LEAVE from"
+cmd 5 "peers"
+wait_for_count "$DEMO/peerC.log" "LAST SEEN" 2
+grep -A3 "LAST SEEN" "$DEMO/peerC.log" | tail -3
 
 step "Checking SHA-256 of every copy"
 ORIG="$(sha "$DEMO/sample.bin")"

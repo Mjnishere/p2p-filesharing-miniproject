@@ -120,6 +120,16 @@ std::vector<PeerListing> TrackerState::list_peers(Clock::time_point now) {
     return out;
 }
 
+bool TrackerState::leave(const std::string& peer_id, const std::string& from_ip) {
+    // [CN] Peer IDs are public (PEERS lists them), so a LEAVE is only
+    // accepted from the same IP address the peer announced from.
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = peers_.find(peer_id);
+    if (it == peers_.end() || it->second.addr.ip != from_ip) return false;
+    remove_peer_locked(peer_id);
+    return true;
+}
+
 std::string TrackerState::handle_request(const std::string& request, const std::string& observed_ip) {
     try {
         ByteReader r(request);
@@ -178,6 +188,12 @@ std::string TrackerState::handle_request(const std::string& request, const std::
                     w.u32(p.file_count);
                     w.u32(p.seconds_since_seen);
                 }
+                return ok_reply(w);
+            }
+            case TrackerMessage::Leave: {
+                const std::string peer_id = r.str();
+                r.expect_end();
+                if (!leave(peer_id, observed_ip)) return error_reply("unknown peer, or not your peer id");
                 return ok_reply(w);
             }
         }
@@ -268,6 +284,12 @@ std::vector<PeerAddress> tracker_lookup(const TrackerAddress& tracker, const Sha
     }
     r.expect_end();
     return out;
+}
+
+void tracker_leave(const TrackerAddress& tracker, const std::string& peer_id) {
+    ByteWriter w = request_of(TrackerMessage::Leave);
+    w.str(peer_id);
+    tracker_call(tracker, w);
 }
 
 std::vector<PeerListing> tracker_peers(const TrackerAddress& tracker) {

@@ -13,6 +13,7 @@
 //   LIST     [11] -> [0][count:u32] count x (FileInfo, seeders:u32)
 //   LOOKUP   [12][file_id:32] -> [0][count:u32] count x (peer_id:str, ip:str, port:u16)
 //   PEERS    [13] -> [0][count:u32] count x (peer_id, ip, port, files:u32, seconds_since_seen:u32)
+//   LEAVE    [14][peer_id:str] -> [0]      (peer is shutting down: forget it now)
 //   FileInfo = [file_id:32][name:str][size:u64][piece_count:u32]
 //   Errors: [status!=0][error text]
 // The peer's IP is not sent by the peer: the tracker takes it from the TCP
@@ -36,7 +37,7 @@ constexpr std::uint16_t kDefaultTrackerPort = 6969;
 constexpr std::chrono::seconds kAnnounceInterval{30};
 constexpr std::chrono::seconds kPeerTimeout{90};
 
-enum class TrackerMessage : std::uint8_t { Announce = 10, List = 11, Lookup = 12, Peers = 13 };
+enum class TrackerMessage : std::uint8_t { Announce = 10, List = 11, Lookup = 12, Peers = 13, Leave = 14 };
 enum class TrackerStatus : std::uint8_t { Ok = 0, BadRequest = 1 };
 
 struct FileInfo {
@@ -78,6 +79,10 @@ public:
     std::vector<FileListing> list_files(Clock::time_point now = Clock::now());
     std::vector<PeerAddress> lookup(const Sha256Digest& file_id, Clock::time_point now = Clock::now());
     std::vector<PeerListing> list_peers(Clock::time_point now = Clock::now());
+    // Forget `peer_id` immediately. Only honoured when the request comes
+    // from the IP the peer announced from, so nobody can remove other
+    // people's peers. Returns true if the peer was removed.
+    bool leave(const std::string& peer_id, const std::string& from_ip);
 
     // Decode one request frame, apply it, and encode the reply (no network).
     // `observed_ip` is the address the request came from.
@@ -123,5 +128,6 @@ void tracker_announce(const TrackerAddress& tracker, const std::string& peer_id,
 std::vector<FileListing> tracker_list(const TrackerAddress& tracker);
 std::vector<PeerAddress> tracker_lookup(const TrackerAddress& tracker, const Sha256Digest& file_id);
 std::vector<PeerListing> tracker_peers(const TrackerAddress& tracker);
+void tracker_leave(const TrackerAddress& tracker, const std::string& peer_id);
 
 }  // namespace p2p

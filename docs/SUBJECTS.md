@@ -19,8 +19,9 @@ Where each CS subject shows up in the code. Format: `file:line` — what it is.
 - src/framing.cpp:71 — ntohl(): network to host byte order
 - src/wire.cpp:7 — binary serialization of structured messages (big-endian, length-prefixed strings)
 - include/p2p/piece_transfer.hpp:4 — peer protocol: PIECE and GET_META messages
-- src/piece_transfer.cpp:40 — 32-bit piece index encoded big-endian
-- include/p2p/tracker.hpp:10 — tracker protocol (temporary): ANNOUNCE / LIST / LOOKUP / PEERS
+- src/piece_transfer.cpp:34 — 32-bit piece index encoded big-endian
+- include/p2p/tracker.hpp:10 — tracker protocol (temporary): ANNOUNCE / LIST / LOOKUP / PEERS / LEAVE
+- src/tracker.cpp:124 — LEAVE accepted only from the peer's own IP address
 
 ## [OS] Operating Systems
 - include/p2p/common.hpp:12 — fixed-size file pieces (block-based file I/O)
@@ -34,36 +35,42 @@ Where each CS subject shows up in the code. Format: `file:line` — what it is.
 - src/file_io.cpp:74 — ftruncate() and sparse files (pre-sizing the download)
 - src/file_io.cpp:80 — pread()/pwrite(): positional I/O without a shared file offset
 - src/file_io.cpp:133 — atomic rename() for crash-safe file replacement
-- src/piece_transfer.cpp:145 — server reads one piece with pread() at index × piece_size
-- src/piece_transfer.cpp:199 — .part file sized to the final length up front
-- src/piece_transfer.cpp:268 — client writes a verified piece in place with pwrite()
-- src/piece_transfer.cpp:290 — .part renamed to the final name only when complete
+- src/piece_transfer.cpp:139 — server reads one piece with pread() at index × piece_size
+- src/piece_transfer.cpp:196 — sequential client writes a verified piece with pwrite()
+- src/download_state.cpp:51 — .part file sized to the final length up front
+- src/download_state.cpp:106 — concurrent pwrite() from several worker threads, no lock needed for the data
+- src/download_state.cpp:123 — .part renamed to the final name only when complete
 - include/p2p/piece_transfer.hpp:97 — mutex protects the shared-file index from concurrent threads
 - src/tcp_service.cpp:25 — poll() with a timeout (portable; no Linux-only epoll) so stop() never hangs
 - src/tcp_service.cpp:45 — thread-per-connection server
 - include/p2p/tcp_service.hpp:47 — mutex + condition variable: stop() waits for all connection threads
 - src/peer.cpp:71 — server threads keep seeding while the main thread runs commands
-- src/peer.cpp:94 — condition_variable::wait_for: periodic announce that wakes instantly on stop
-- include/p2p/tracker.hpp:104 — one mutex guards both tracker tables (multi-threaded server)
+- src/peer.cpp:101 — condition_variable::wait_for: periodic announce that wakes instantly on stop
+- include/p2p/tracker.hpp:109 — one mutex guards both tracker tables (multi-threaded server)
+- src/parallel_download.cpp:86 — idle workers sleep on a condition variable until work appears or the download ends
+- src/parallel_download.cpp:152 — shared work queue protected by a mutex (producer/consumer)
 
 ## [DAA] Design & Analysis of Algorithms
 - src/sha256.cpp:37 — SHA-256 compression function: O(n) time, O(1) memory hashing
 - src/metainfo.cpp:90 — overflow-safe ceiling division for the piece count
 - src/metainfo.cpp:117 — single pass computes every piece hash and the whole-file hash
-- src/piece_transfer.cpp:264 — verify each piece before writing; a bad piece costs one re-download
-- src/peer.cpp:150 — random shuffle of seeders spreads load across peers
+- src/piece_transfer.cpp:193 — verify each piece before writing; a bad piece costs one re-download
+- src/peer.cpp:157 — random shuffle of seeders spreads load across downloaders
 - src/tracker.cpp:64 — lazy expiry: sweep stale peers at the start of each operation
+- src/parallel_download.cpp:92 — scheduling: "free worker takes next piece" (self-balancing: fast peers do more)
 
 ## [DS] Data Structures
 - include/p2p/sha256.hpp:38 — fixed 64-byte block buffer for streaming input
 - include/p2p/bitfield.hpp:10 — bitfield: packed bit array, one bit per piece
 - include/p2p/metainfo.hpp:39 — metainfo record with a vector of piece hashes (O(1) lookup by index)
 - include/p2p/piece_transfer.hpp:95 — hash map from file ID to shared file (O(1) average lookup)
-- include/p2p/tracker.hpp:101 — two hash maps (peer → files, file → set of peers) for O(1) lookups both ways
+- include/p2p/tracker.hpp:106 — two hash maps (peer → files, file → set of peers) for O(1) lookups both ways
+- src/parallel_download.cpp:152 — piece queue: std::deque of missing piece indices
+- src/parallel_download.cpp:130 — failed piece pushed back to the FRONT of the deque (retried first)
 
 ## [DBMS] Database Management Systems
-- src/piece_transfer.cpp:170 — write data first, then an atomic "commit record" (the bitfield)
-- src/piece_transfer.cpp:201 — crash recovery: re-verify every piece the saved state claims
+- src/download_state.cpp:97 — write data first, then an atomic "commit record" (the bitfield)
+- src/download_state.cpp:53 — crash recovery: re-verify every piece the saved state claims
 
 ## [OOP] Object-Oriented Programming
 - include/p2p/socket.hpp:9 — RAII: destructor closes the socket automatically
@@ -71,4 +78,5 @@ Where each CS subject shows up in the code. Format: `file:line` — what it is.
 - include/p2p/sha256.hpp:14 — encapsulation: private hash state behind update()/finish()
 - include/p2p/file_io.hpp:14 — RAII File class for regular files (move-only)
 - include/p2p/piece_transfer.hpp:64 — PieceServer class owns the shared-file index
-- include/p2p/peer.hpp:41 — composition: Peer has a PieceServer, a TcpService and an announce thread
+- include/p2p/peer.hpp:43 — composition: Peer has a PieceServer, a TcpService and an announce thread
+- include/p2p/download_state.hpp:20 — DownloadState: one class reused by both downloaders

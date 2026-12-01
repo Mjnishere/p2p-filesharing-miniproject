@@ -5,7 +5,7 @@
 #include <system_error>
 #include <utility>
 
-#include "p2p/bitfield.hpp"
+#include "p2p/download_state.hpp"
 #include "p2p/file_io.hpp"
 #include "p2p/framing.hpp"
 
@@ -17,12 +17,6 @@ namespace {
 
 std::string id_key(const Sha256Digest& id) {
     return std::string(reinterpret_cast<const char*>(id.data()), id.size());
-}
-
-Sha256Digest hash_bytes(const char* data, std::size_t len) {
-    Sha256 h;
-    h.update(data, len);
-    return h.finish();
 }
 
 std::string error_response(PieceStatus status, const std::string& text) {
@@ -164,90 +158,25 @@ std::size_t PieceServer::serve_connection(const Socket& conn) const {
 fs::path part_path_for(const fs::path& dir, const Metainfo& m) { return dir / (m.name + ".part"); }
 fs::path bitfield_path_for(const fs::path& dir, const Metainfo& m) { return dir / (m.name + ".bitfield"); }
 
-namespace {
-
-void save_bitfield(const fs::path& path, const Metainfo& meta, const Bitfield& have) {
-    // [DBMS] This is our "commit record". The piece data is written FIRST,
-    // and only then is the bitfield updated, atomically (temp file +
-    // rename). If we are killed in between, the bitfield simply doesn't
-    // list the piece yet and it is downloaded again: the same
-    // write-data-then-commit ordering databases use to survive crashes.
-    write_file_atomic(path, id_key(meta.file_id) + have.bytes());
-}
-
-// Work out which pieces we already have from an earlier run.
-Bitfield load_resume_state(const Metainfo& meta, const File& part, const fs::path& state_path,
-                           const std::function<void(PieceEvent::Kind, std::uint32_t, int)>& emit) {
-    const std::uint32_t n = meta.piece_count();
-    Bitfield have(n);
-    bool resumed = false;
-    std::error_code ec;
-    if (fs::exists(state_path, ec)) {
-        try {
-            const std::string saved = read_whole_file(state_path);
-            const std::string id = id_key(meta.file_id);
-            // Only trust state that belongs to this exact file (same file_id).
-            if (saved.size() == id.size() + (n + 7) / 8 && saved.compare(0, id.size(), id) == 0) {
-                have = Bitfield::from_bytes(n, saved.substr(id.size()));
-                resumed = true;
-            }
-        } catch (const std::exception&) {
-            // Unreadable or corrupt state: start from scratch.
-        }
-    }
-    if (!resumed) part.resize(0);  // discard data from some other download
-    part.resize(meta.size);        // [OS] sparse file of the final size
-
-    // [DBMS] Recovery: never trust the saved state blindly. Re-verify every
-    // piece it claims (a power cut can lose data the bitfield says was
-    // written); anything that fails is simply downloaded again.
-    std::string buf;
-    for (std::uint32_t i = 0; i < n; ++i) {
-        if (!have.test(i)) continue;
-        const std::uint32_t len = meta.piece_length(i);
-        buf.resize(len);
-        part.read_at(&buf[0], len, meta.piece_offset(i));
-        if (hash_bytes(buf.data(), len) == meta.piece_hashes[i]) {
-            emit(PieceEvent::Kind::ResumeVerified, i, 0);
-        } else {
-            have.reset(i);
-            emit(PieceEvent::Kind::ResumeCorrupt, i, 0);
-        }
-    }
-    return have;
-}
-
-}  // namespace
-
 PieceDownloadResult download_pieces(const Socket& conn, const Metainfo& meta,
                                     const fs::path& downloads_dir, const DownloadOptions& options) {
-    // meta.name decides where we write, so it must be a plain file name.
-    if (!is_safe_filename(meta.name))
-        throw std::invalid_argument("unsafe file name in .meta: \"" + meta.name + "\"");
-    if (meta.piece_count() != piece_count_for(meta.size, meta.piece_size))
-        throw std::invalid_argument("inconsistent .meta: piece count does not match size");
     if (options.max_attempts < 1) throw std::invalid_argument("max_attempts must be >= 1");
-
     auto emit = [&options](PieceEvent::Kind kind, std::uint32_t index, int attempt) {
         if (options.on_event) options.on_event(PieceEvent{kind, index, attempt});
     };
 
-    fs::create_directories(downloads_dir);
-    const fs::path final_path = downloads_dir / meta.name;
-    const fs::path part_path = part_path_for(downloads_dir, meta);
-    const fs::path state_path = bitfield_path_for(downloads_dir, meta);
+    // Validates the .meta, opens the .part, resumes from the bitfield.
+    DownloadState state(meta, downloads_dir, [&](std::uint32_t i, bool ok) {
+        emit(ok ? PieceEvent::Kind::ResumeVerified : PieceEvent::Kind::ResumeCorrupt, i, 0);
+    });
 
     PieceDownloadResult result;
     result.pieces_total = meta.piece_count();
-
-    File part = File::open_read_write(part_path);
-    Bitfield have = load_resume_state(meta, part, state_path, emit);
-    result.pieces_resumed = static_cast<std::uint32_t>(have.count());
-    save_bitfield(state_path, meta, have);
+    result.pieces_resumed = state.resumed();
 
     std::string frame;  // reused for every response: no per-piece allocation
     for (std::uint32_t i = 0; i < meta.piece_count(); ++i) {
-        if (have.test(i)) continue;  // resume: skip pieces we already have
+        if (state.has(i)) continue;  // resume: skip pieces we already have
         const std::uint32_t len = meta.piece_length(i);
 
         bool stored = false;
@@ -263,11 +192,8 @@ PieceDownloadResult download_pieces(const Socket& conn, const Metainfo& meta,
 
             // [DAA] Verify BEFORE writing: one hash per piece means a bad
             // piece costs one re-download of 256 KiB, not the whole file.
-            if (frame.size() == 1 + static_cast<std::size_t>(len) &&
-                hash_bytes(frame.data() + 1, len) == meta.piece_hashes[i]) {
-                part.write_at(frame.data() + 1, len, meta.piece_offset(i));  // [OS] pwrite
-                have.set(i);
-                save_bitfield(state_path, meta, have);
+            if (state.verify(i, frame.data() + 1, frame.size() - 1)) {
+                state.store(i, frame.data() + 1, len);  // [OS] pwrite at its offset
                 ++result.pieces_downloaded;
                 emit(PieceEvent::Kind::Downloaded, i, attempt);
                 stored = true;
@@ -280,16 +206,7 @@ PieceDownloadResult download_pieces(const Socket& conn, const Metainfo& meta,
             throw std::runtime_error("piece " + std::to_string(i) + " failed verification " +
                                      std::to_string(options.max_attempts) + " times");
     }
-    part.close();
-
-    // Every piece matched its hash; the whole-file hash is a final check
-    // that the .meta itself is consistent.
-    if (sha256_file(part_path) != meta.file_id)
-        throw std::runtime_error("whole-file SHA-256 does not match file_id");
-
-    fs::rename(part_path, final_path);  // [OS] atomic: file appears complete or not at all
-    fs::remove(state_path);
-    result.saved_path = final_path;
+    result.saved_path = state.finish();
     return result;
 }
 

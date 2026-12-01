@@ -79,16 +79,23 @@ static void test_three_peers() {
 
     // B downloads by name: the only holder is A.
     const GetResult rb = B->get("video.bin");
-    CHECK(rb.source.port == A->port());
+    const std::string a_label = "127.0.0.1:" + std::to_string(A->port());
+    const std::string b_label = "127.0.0.1:" + std::to_string(B->port());
     CHECK(rb.stats.pieces_downloaded == 4);
+    CHECK(rb.stats.pieces_per_peer.size() == 1 && rb.stats.pieces_per_peer.count(a_label) == 1);
     CHECK(sha256_file(g_root / "B" / "video.bin") == info.file_id);
     CHECK(fs::exists(g_root / "B" / "video.bin.meta"));
     // ...and is now seeding it.
     CHECK(seeders_of(*C, "video.bin") == 2);
 
-    // C downloads by ID prefix, from A or B.
+    // C downloads by ID prefix, from A and/or B in parallel.
     const GetResult rc = C->get(Sha256::to_hex(info.file_id).substr(0, 10));
-    CHECK(rc.source.port == A->port() || rc.source.port == B->port());
+    std::uint32_t from_ab = 0;
+    for (const auto& kv : rc.stats.pieces_per_peer) {
+        CHECK(kv.first == a_label || kv.first == b_label);
+        from_ab += kv.second;
+    }
+    CHECK(from_ab == 4);
     CHECK(sha256_file(g_root / "C" / "video.bin") == info.file_id);
     CHECK(seeders_of(*A, "video.bin") == 3);
 
@@ -104,17 +111,16 @@ static void test_three_peers() {
     CHECK_THROWS(std::runtime_error, C->get("video.bin"));      // already have it
     CHECK_THROWS(std::runtime_error, C->get("no-such-file"));   // not on the network
 
-    // Fallback: A shares a second file, B gets it, then A goes away
-    // without telling the tracker. C must still get it (from B).
+    // Fallback: A shares a second file, B gets it, then A CRASHES (no
+    // LEAVE). The tracker still lists A, but C must still get the file.
     const fs::path doc = g_root / "outside" / "doc.bin";
-    write_random(doc, 100000, 2);
+    write_random(doc, 3 * kPieceSize, 2);
     A->share(doc);
     B->get("doc.bin");
-    const std::uint16_t a_port = A->port();
-    A->stop();
-    CHECK(seeders_of(*C, "doc.bin") == 2);  // tracker hasn't noticed yet (90 s timeout)
+    A->stop(/*send_leave=*/false);
+    CHECK(seeders_of(*C, "doc.bin") == 2);  // tracker hasn't noticed (90 s timeout)
     const GetResult rd = C->get("doc.bin");
-    CHECK(rd.source.port == B->port() && rd.source.port != a_port);
+    CHECK(rd.stats.pieces_per_peer.size() == 1 && rd.stats.pieces_per_peer.count(b_label) == 1);
     CHECK(sha256_file(g_root / "C" / "doc.bin") == sha256_file(doc));
 
     // Two different files with the same name: "get" by name must refuse.
@@ -131,6 +137,20 @@ static void test_three_peers() {
     const auto before = sha256_file(g_root / "B" / "clash.txt");
     CHECK_THROWS(std::invalid_argument, B->get("clash.txt"));
     CHECK(sha256_file(g_root / "B" / "clash.txt") == before);
+}
+
+static void test_leave_on_quit() {
+    // A clean quit sends LEAVE: the others stop seeing that peer at once.
+    TestTracker tracker;
+    auto A = make_peer("LA", tracker.address());
+    auto B = make_peer("LB", tracker.address());
+    write_random(g_root / "outside" / "l.bin", 1000, 8);
+    A->share(g_root / "outside" / "l.bin");
+    CHECK(B->peers().size() == 2);
+    CHECK(seeders_of(*B, "l.bin") == 1);
+    A->stop();  // default: send LEAVE
+    CHECK(B->peers().size() == 1);
+    CHECK(seeders_of(*B, "l.bin") == 0);  // file left the list with its only seeder
 }
 
 static void test_restart_reshares_folder() {
@@ -195,6 +215,7 @@ int main() {
     fs::remove_all(g_root);
     test_resolve_query();
     test_three_peers();
+    test_leave_on_quit();
     test_restart_reshares_folder();
     test_reannounce_and_expiry();
     test_tracker_down();

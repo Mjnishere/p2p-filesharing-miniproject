@@ -17,6 +17,7 @@
 
 #include "p2p/common.hpp"
 #include "p2p/metainfo.hpp"
+#include "p2p/parallel_download.hpp"
 #include "p2p/piece_transfer.hpp"
 #include "p2p/tcp_service.hpp"
 #include "p2p/tracker.hpp"
@@ -28,14 +29,15 @@ struct PeerConfig {
     std::filesystem::path folder = "peer-data";  // shared files + downloads
     TrackerAddress tracker;
     std::chrono::milliseconds announce_interval = kAnnounceInterval;
+    std::size_t max_parallel_peers = 4;  // peers downloaded from at the same time
     std::function<void(const std::string&)> log;  // status messages (may be called from any thread)
+    std::function<void(const ParallelEvent&)> on_progress;  // per-piece download progress
 };
 
 struct GetResult {
     FileInfo info;
     std::filesystem::path path;
-    PeerAddress source;  // the peer the download finished from
-    PieceDownloadResult stats;
+    ParallelResult stats;  // includes which peer sent how many pieces
 };
 
 // [OOP] Composition: a Peer *has* a PieceServer (what we share), a
@@ -51,8 +53,10 @@ public:
     // Share everything already in the folder, start serving, announce, and
     // start re-announcing every announce_interval.
     void start();
-    // Stop announcing and serving. Called by the destructor too.
-    void stop();
+    // Stop announcing, tell the tracker we're leaving (LEAVE) so others
+    // stop seeing us at once, and stop serving. Called by the destructor.
+    // send_leave = false simulates a crash (tests).
+    void stop(bool send_leave = true);
 
     std::uint16_t port() const { return service_.port(); }
     const std::string& peer_id() const { return peer_id_; }
@@ -63,8 +67,8 @@ public:
     std::vector<FileListing> list() const;   // every file the tracker knows
     std::vector<PeerListing> peers() const;  // every live peer
     // Find `query` (file ID, unique ID prefix of 6+ hex chars, or exact
-    // name), download it from a peer that has it (trying the next peer if
-    // one fails, resuming where the last one stopped) and start seeding it.
+    // name), fetch its .meta from one holder, download the pieces from up to
+    // max_parallel_peers holders at once, then start seeding it.
     GetResult get(const std::string& query);
 
     // Tell the tracker what we share right now. Returns false if the

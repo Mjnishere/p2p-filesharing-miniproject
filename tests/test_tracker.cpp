@@ -64,6 +64,21 @@ static void test_tables_and_expiry() {
     CHECK(t.list_peers(t0 + 200s).size() == 1 && t.list_files(t0 + 200s).empty());
 }
 
+static void test_leave() {
+    TrackerState t;
+    const FileInfo f = file("x.bin");
+    t.announce(PeerAddress{"A", "10.0.0.1", 7001}, {f});
+    t.announce(PeerAddress{"B", "10.0.0.2", 7002}, {f});
+    CHECK(!t.leave("A", "10.0.0.99"));  // someone else can't remove A
+    CHECK(t.list_peers().size() == 2);
+    CHECK(t.leave("A", "10.0.0.1"));
+    CHECK(t.list_peers().size() == 1);
+    CHECK(t.lookup(f.file_id).size() == 1);
+    CHECK(!t.leave("A", "10.0.0.1"));  // already gone
+    CHECK(t.leave("B", "10.0.0.2"));
+    CHECK(t.list_files().empty());      // last holder left: file forgotten
+}
+
 static std::string announce_frame(const std::string& id, std::uint16_t port, const std::vector<FileInfo>& fs) {
     ByteWriter w;
     w.u8(static_cast<std::uint8_t>(TrackerMessage::Announce));
@@ -145,6 +160,9 @@ static void test_over_tcp() {
     const auto peers = tracker_peers(addr);
     CHECK(peers.size() == 2 && peers[0].addr.port == 7001 && peers[0].file_count == 2);
     CHECK_THROWS(std::runtime_error, tracker_announce(addr, "C", 0, {}));  // tracker's error comes back
+    tracker_leave(addr, "B");
+    CHECK(tracker_peers(addr).size() == 1);
+    CHECK_THROWS(std::runtime_error, tracker_leave(addr, "B"));  // not known any more
 
     // stop() must not hang on a connected client that never sends anything.
     Socket idle = tcp_connect("127.0.0.1", service.port());
@@ -167,6 +185,7 @@ static void test_parse_address() {
 
 int main() {
     test_tables_and_expiry();
+    test_leave();
     test_handle_request_validation();
     test_concurrent_access();
     test_over_tcp();

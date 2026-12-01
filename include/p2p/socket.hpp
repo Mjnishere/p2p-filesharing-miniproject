@@ -40,7 +40,9 @@ Socket tcp_listen(std::uint16_t port, int backlog = 16);
 Socket tcp_accept(const Socket& listener);
 
 // [CN] Connect to host:port (host may be a name like "localhost" or an IP).
-Socket tcp_connect(const std::string& host, std::uint16_t port);
+// timeout_ms < 0 waits as long as the OS does (can be minutes for an
+// unreachable host); otherwise give up after timeout_ms milliseconds.
+Socket tcp_connect(const std::string& host, std::uint16_t port, int timeout_ms = -1);
 
 // Return the local port a socket is bound to (after tcp_listen with port 0).
 std::uint16_t local_port(const Socket& s);

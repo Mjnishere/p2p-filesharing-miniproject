@@ -4,6 +4,8 @@
 #include <cctype>
 #include <random>
 #include <stdexcept>
+#include <thread>
+#include <unordered_map>
 #include <utility>
 
 #include "p2p/sha256.hpp"
@@ -72,24 +74,47 @@ void Peer::start() {
     // others while this thread waits for the user's next command.
     service_.start(cfg_.port, [this](const Socket& conn) { files_.serve_connection(conn); });
     started_ = true;
-    announce_now();
-    announcer_ = std::thread([this] { announce_loop(); });
+
+    if (uses_tracker()) {
+        announce_now();
+        announcer_ = std::thread([this] { announce_loop(); });
+        return;
+    }
+    discovery_ = std::make_unique<Discovery>(cfg_.discovery, peer_id_, port(), [this](const DiscoveryEvent& e) {
+        const std::string who = e.peer.peer_id + " at " + e.peer.ip + ":" + std::to_string(e.peer.tcp_port);
+        switch (e.kind) {
+            case DiscoveryEvent::Kind::Discovered: say("[E2] discovered peer " + who); break;
+            case DiscoveryEvent::Kind::Left: say("[E2] peer " + who + " left (BYE)"); break;
+            case DiscoveryEvent::Kind::TimedOut: say("[E2] peer " + who + " left (silent too long)"); break;
+        }
+    });
+    try {
+        discovery_->start();
+    } catch (...) {
+        service_.stop();
+        started_ = false;
+        throw;
+    }
 }
 
-void Peer::stop(bool send_leave) {
+void Peer::stop(bool send_goodbye) {
     if (!started_) return;
-    {
-        std::lock_guard<std::mutex> lock(announce_mu_);
-        stopping_ = true;
-    }
-    announce_cv_.notify_all();
-    if (announcer_.joinable()) announcer_.join();  // no announce can race the LEAVE
-    if (send_leave) {
-        try {
-            tracker_leave(cfg_.tracker, peer_id_);
-        } catch (const std::exception&) {
-            // Tracker down: it will forget us after 90 s anyway.
+    if (uses_tracker()) {
+        {
+            std::lock_guard<std::mutex> lock(announce_mu_);
+            stopping_ = true;
         }
+        announce_cv_.notify_all();
+        if (announcer_.joinable()) announcer_.join();  // no announce can race the LEAVE
+        if (send_goodbye) {
+            try {
+                tracker_leave(*cfg_.tracker, peer_id_);
+            } catch (const std::exception&) {
+                // Tracker down: it will forget us after 90 s anyway.
+            }
+        }
+    } else if (discovery_) {
+        discovery_->stop(send_goodbye);  // BYE
     }
     service_.stop();
     started_ = false;
@@ -114,8 +139,9 @@ std::vector<FileInfo> Peer::local_files() const {
 }
 
 bool Peer::announce_now() {
+    if (!uses_tracker()) return true;
     try {
-        tracker_announce(cfg_.tracker, peer_id_, port(), local_files());
+        tracker_announce(*cfg_.tracker, peer_id_, port(), local_files());
         if (!tracker_ok_.exchange(true)) say("Tracker is reachable again");
         return true;
     } catch (const std::exception& e) {
@@ -135,20 +161,105 @@ FileInfo Peer::share(const fs::path& file) {
     }
     save_metainfo(meta, cfg_.folder / (meta.name + ".meta"));
     files_.add_file(fs::absolute(file), std::move(meta));
-    announce_now();
+    announce_now();  // multicast mode: nothing to do, others will ask us
     return info;
 }
 
-std::vector<FileListing> Peer::list() const { return tracker_list(cfg_.tracker); }
+std::vector<NetworkFile> Peer::gather_network_files() {
+    const std::vector<DiscoveredPeer> peers = discovery_ ? discovery_->peers() : std::vector<DiscoveredPeer>{};
+    // [CN] Ask every discovered peer for its file list over TCP, all at the
+    // same time (one short-lived thread each), with a 2 s connect timeout so
+    // a peer that just vanished can't stall the command.
+    std::vector<std::vector<FileInfo>> answers(peers.size());
+    std::vector<std::string> errors(peers.size());
+    std::vector<std::thread> threads;
+    for (std::size_t i = 0; i < peers.size(); ++i) {
+        threads.emplace_back([&, i] {
+            try {
+                Socket conn = tcp_connect(peers[i].ip, peers[i].tcp_port, 2000);
+                set_timeouts(conn, 5);
+                answers[i] = fetch_file_list(conn);
+            } catch (const std::exception& e) {
+                errors[i] = e.what();
+            }
+        });
+    }
+    for (auto& t : threads) t.join();
 
-std::vector<PeerListing> Peer::peers() const { return tracker_peers(cfg_.tracker); }
+    // [DS] Merge the answers: hash map file_id -> (info, holders).
+    std::unordered_map<std::string, NetworkFile> merged;
+    std::vector<std::string> order;
+    for (std::size_t i = 0; i < peers.size(); ++i) {
+        if (!errors[i].empty()) {
+            say("  peer " + peers[i].peer_id + " did not answer: " + errors[i]);
+            continue;
+        }
+        for (const FileInfo& f : answers[i]) {
+            const std::string key(reinterpret_cast<const char*>(f.file_id.data()), f.file_id.size());
+            auto it = merged.find(key);
+            if (it == merged.end()) {
+                it = merged.emplace(key, NetworkFile{f, {}}).first;
+                order.push_back(key);
+            }
+            it->second.holders.push_back({peers[i].peer_id, peers[i].ip, peers[i].tcp_port});
+        }
+    }
+    std::vector<NetworkFile> out;
+    for (const auto& k : order) out.push_back(std::move(merged[k]));
+    std::sort(out.begin(), out.end(),
+              [](const NetworkFile& a, const NetworkFile& b) { return a.info.name < b.info.name; });
+    return out;
+}
+
+std::vector<FileListing> Peer::list() {
+    if (uses_tracker()) return tracker_list(*cfg_.tracker);
+    std::vector<FileListing> out;
+    // Our own files are on the network too (others can download them).
+    std::vector<NetworkFile> net = gather_network_files();
+    for (const FileInfo& mine : local_files()) {
+        const bool known = std::any_of(net.begin(), net.end(),
+                                       [&](const NetworkFile& n) { return n.info.file_id == mine.file_id; });
+        if (!known) net.push_back({mine, {}});
+    }
+    for (const NetworkFile& n : net) {
+        const bool mine = files_.find(n.info.file_id) != nullptr;
+        out.push_back({n.info, static_cast<std::uint32_t>(n.holders.size()) + (mine ? 1u : 0u)});
+    }
+    std::sort(out.begin(), out.end(),
+              [](const FileListing& a, const FileListing& b) { return a.info.name < b.info.name; });
+    return out;
+}
+
+std::vector<PeerListing> Peer::peers() const {
+    if (uses_tracker()) return tracker_peers(*cfg_.tracker);
+    std::vector<PeerListing> out;
+    if (!discovery_) return out;
+    const auto now = DiscoveryClock::now();
+    for (const DiscoveredPeer& d : discovery_->peers()) {
+        const auto age = std::chrono::duration_cast<std::chrono::seconds>(now - d.last_seen).count();
+        out.push_back({{d.peer_id, d.ip, d.tcp_port}, 0, static_cast<std::uint32_t>(std::max<long long>(0, age))});
+    }
+    return out;
+}
 
 GetResult Peer::get(const std::string& query) {
-    const FileInfo wanted = resolve_query(tracker_list(cfg_.tracker), query);
-    if (files_.find(wanted.file_id) != nullptr)
-        throw std::runtime_error("you already have " + wanted.name);
+    if (uses_tracker()) {
+        const FileInfo wanted = resolve_query(tracker_list(*cfg_.tracker), query);
+        if (files_.find(wanted.file_id) != nullptr) throw std::runtime_error("you already have " + wanted.name);
+        return download_from(wanted, tracker_lookup(*cfg_.tracker, wanted.file_id));
+    }
+    // Multicast mode: no tracker. Ask the peers themselves who has what.
+    const std::vector<NetworkFile> net = gather_network_files();
+    std::vector<FileListing> listing;
+    for (const auto& n : net) listing.push_back({n.info, static_cast<std::uint32_t>(n.holders.size())});
+    const FileInfo wanted = resolve_query(listing, query);
+    if (files_.find(wanted.file_id) != nullptr) throw std::runtime_error("you already have " + wanted.name);
+    for (const auto& n : net)
+        if (n.info.file_id == wanted.file_id) return download_from(wanted, n.holders);
+    throw std::logic_error("resolved file vanished");
+}
 
-    std::vector<PeerAddress> holders = tracker_lookup(cfg_.tracker, wanted.file_id);
+GetResult Peer::download_from(const FileInfo& wanted, std::vector<PeerAddress> holders) {
     holders.erase(std::remove_if(holders.begin(), holders.end(),
                                  [this](const PeerAddress& p) { return p.peer_id == peer_id_; }),
                   holders.end());
@@ -164,7 +275,7 @@ GetResult Peer::get(const std::string& query) {
     std::string last_error;
     for (const PeerAddress& h : holders) {
         try {
-            Socket conn = tcp_connect(h.ip, h.port);
+            Socket conn = tcp_connect(h.ip, h.port, 3000);
             set_timeouts(conn, 15);
             meta = fetch_metainfo(conn, wanted.file_id);
             have_meta = true;

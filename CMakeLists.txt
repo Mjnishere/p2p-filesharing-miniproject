@@ -34,6 +34,8 @@ add_library(p2p_core
   src/tcp_service.cpp
   src/tracker.cpp
   src/peer.cpp
+  src/types.cpp
+  src/discovery.cpp
 )
 target_link_libraries(p2p_core PUBLIC Threads::Threads)
 target_include_directories(p2p_core PUBLIC ${CMAKE_SOURCE_DIR}/include)
@@ -101,6 +103,10 @@ add_test(NAME tracker COMMAND test_tracker)
 add_executable(test_parallel tests/test_parallel.cpp)
 target_link_libraries(test_parallel PRIVATE p2p_core Threads::Threads)
 add_test(NAME parallel COMMAND test_parallel)
+
+add_executable(test_discovery tests/test_discovery.cpp)
+target_link_libraries(test_discovery PRIVATE p2p_core Threads::Threads)
+add_test(NAME discovery COMMAND test_discovery)
 
 add_executable(test_network tests/test_network.cpp)
 target_link_libraries(test_network PRIVATE p2p_core Threads::Threads)

@@ -5,6 +5,8 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -85,7 +87,46 @@ Socket tcp_accept(const Socket& listener) {
     }
 }
 
-Socket tcp_connect(const std::string& host, std::uint16_t port) {
+namespace {
+
+// [CN] connect() with a deadline: switch the socket to non-blocking, start
+// the TCP handshake, and poll() until it completes or time runs out.
+bool connect_with_timeout(const Socket& s, const sockaddr* addr, socklen_t len, int timeout_ms,
+                          std::string& err) {
+    if (timeout_ms < 0) {
+        if (::connect(s.fd(), addr, len) == 0) return true;
+        err = std::strerror(errno);
+        return false;
+    }
+    const int flags = ::fcntl(s.fd(), F_GETFL, 0);
+    ::fcntl(s.fd(), F_SETFL, flags | O_NONBLOCK);
+    bool ok = false;
+    if (::connect(s.fd(), addr, len) == 0) {
+        ok = true;
+    } else if (errno == EINPROGRESS) {
+        pollfd pfd{s.fd(), POLLOUT, 0};
+        const int ready = ::poll(&pfd, 1, timeout_ms);
+        if (ready == 0) {
+            err = "connection timed out";
+        } else if (ready > 0) {
+            int so_error = 0;
+            socklen_t sl = sizeof(so_error);
+            ::getsockopt(s.fd(), SOL_SOCKET, SO_ERROR, &so_error, &sl);
+            ok = (so_error == 0);
+            if (!ok) err = std::strerror(so_error);
+        } else {
+            err = std::strerror(errno);
+        }
+    } else {
+        err = std::strerror(errno);
+    }
+    ::fcntl(s.fd(), F_SETFL, flags);  // back to blocking for normal use
+    return ok;
+}
+
+}  // namespace
+
+Socket tcp_connect(const std::string& host, std::uint16_t port, int timeout_ms) {
     // [CN] DNS / name resolution: turn "localhost" into an IP address.
     addrinfo hints{};
     hints.ai_family = AF_INET;
@@ -101,11 +142,10 @@ Socket tcp_connect(const std::string& host, std::uint16_t port) {
     for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
         Socket s(::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol));
         if (!s.valid()) { last_err = std::strerror(errno); continue; }
-        if (::connect(s.fd(), ai->ai_addr, ai->ai_addrlen) == 0) {
+        if (connect_with_timeout(s, ai->ai_addr, ai->ai_addrlen, timeout_ms, last_err)) {
             ::freeaddrinfo(res);
             return s;
         }
-        last_err = std::strerror(errno);
     }
     ::freeaddrinfo(res);
     throw std::runtime_error("connect to " + host + ":" + port_str + ": " + last_err);

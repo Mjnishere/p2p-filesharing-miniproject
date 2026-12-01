@@ -1,7 +1,8 @@
 #pragma once
 // A peer is server and client at once:
-//   - a TcpService thread serves pieces and .meta files to other peers,
-//   - an announce thread tells the tracker what we share, every 30 s,
+//   - a TcpService thread serves pieces, .meta files and file lists,
+//   - peer discovery runs in the background: UDP multicast by default
+//     (no server needed), or the optional tracker (--tracker HOST:PORT),
 //   - the caller's thread runs commands (share / list / get / peers).
 
 #include <atomic>
@@ -10,26 +11,32 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "p2p/common.hpp"
+#include "p2p/discovery.hpp"
 #include "p2p/metainfo.hpp"
 #include "p2p/parallel_download.hpp"
 #include "p2p/piece_transfer.hpp"
 #include "p2p/tcp_service.hpp"
 #include "p2p/tracker.hpp"
+#include "p2p/types.hpp"
 
 namespace p2p {
 
 struct PeerConfig {
-    std::uint16_t port = kDefaultPort;  // 0 = any free port
+    std::uint16_t port = kDefaultPort;           // TCP port; 0 = any free port
     std::filesystem::path folder = "peer-data";  // shared files + downloads
-    TrackerAddress tracker;
-    std::chrono::milliseconds announce_interval = kAnnounceInterval;
-    std::size_t max_parallel_peers = 4;  // peers downloaded from at the same time
+    // Set = legacy tracker mode. Empty (default) = multicast discovery.
+    std::optional<TrackerAddress> tracker;
+    DiscoveryConfig discovery;                    // used in multicast mode
+    std::chrono::milliseconds announce_interval = kAnnounceInterval;  // tracker mode
+    std::size_t max_parallel_peers = 4;
     std::function<void(const std::string&)> log;  // status messages (may be called from any thread)
     std::function<void(const ParallelEvent&)> on_progress;  // per-piece download progress
 };
@@ -40,9 +47,16 @@ struct GetResult {
     ParallelResult stats;  // includes which peer sent how many pieces
 };
 
+// A file somewhere on the network, and the peers that have it.
+struct NetworkFile {
+    FileInfo info;
+    std::vector<PeerAddress> holders;
+};
+
 // [OOP] Composition: a Peer *has* a PieceServer (what we share), a
-// TcpService (who we serve) and an announce thread (how others find us),
-// and exposes one simple interface for the command prompt.
+// TcpService (who we serve) and a discovery mechanism (how we find others),
+// and exposes one simple interface for the command prompt. Which discovery
+// mechanism is used is hidden from the commands.
 class Peer {
 public:
     explicit Peer(PeerConfig config);
@@ -50,32 +64,36 @@ public:
     Peer(const Peer&) = delete;
     Peer& operator=(const Peer&) = delete;
 
-    // Share everything already in the folder, start serving, announce, and
-    // start re-announcing every announce_interval.
+    // Share everything already in the folder, start serving, start discovery.
     void start();
-    // Stop announcing, tell the tracker we're leaving (LEAVE) so others
-    // stop seeing us at once, and stop serving. Called by the destructor.
-    // send_leave = false simulates a crash (tests).
-    void stop(bool send_leave = true);
+    // Say goodbye (BYE / LEAVE) so others drop us at once, and stop.
+    // send_goodbye = false simulates a crash (tests).
+    void stop(bool send_goodbye = true);
 
+    bool uses_tracker() const { return cfg_.tracker.has_value(); }
     std::uint16_t port() const { return service_.port(); }
     const std::string& peer_id() const { return peer_id_; }
     std::vector<FileInfo> local_files() const;
 
     // Create <name>.meta in our folder and start seeding `file`.
     FileInfo share(const std::filesystem::path& file);
-    std::vector<FileListing> list() const;   // every file the tracker knows
-    std::vector<PeerListing> peers() const;  // every live peer
+    // Every file on the network. Multicast mode: asks each discovered peer
+    // with LIST_FILES and merges the answers. Tracker mode: asks the tracker.
+    std::vector<FileListing> list();
+    // Known peers. Multicast mode: the discovery table (file_count is 0).
+    std::vector<PeerListing> peers() const;
     // Find `query` (file ID, unique ID prefix of 6+ hex chars, or exact
     // name), fetch its .meta from one holder, download the pieces from up to
     // max_parallel_peers holders at once, then start seeding it.
     GetResult get(const std::string& query);
 
-    // Tell the tracker what we share right now. Returns false if the
-    // tracker is unreachable (logged once, until it is reachable again).
+    // Tracker mode: tell the tracker what we share now. Returns false if it
+    // is unreachable. Multicast mode: nothing to do, returns true.
     bool announce_now();
 
 private:
+    std::vector<NetworkFile> gather_network_files();
+    GetResult download_from(const FileInfo& wanted, std::vector<PeerAddress> holders);
     void announce_loop();
     void say(const std::string& msg) const;
 
@@ -83,13 +101,15 @@ private:
     std::string peer_id_;
     PieceServer files_;
     TcpService service_;
+    std::unique_ptr<Discovery> discovery_;  // multicast mode only
     bool started_ = false;
 
+    // tracker mode
     std::thread announcer_;
     std::mutex announce_mu_;
     std::condition_variable announce_cv_;
-    bool stopping_ = false;                 // guarded by announce_mu_
-    std::atomic<bool> tracker_ok_{true};    // for "unreachable" log messages
+    bool stopping_ = false;               // guarded by announce_mu_
+    std::atomic<bool> tracker_ok_{true};  // for "unreachable" log messages
 };
 
 FileInfo to_file_info(const Metainfo& m);

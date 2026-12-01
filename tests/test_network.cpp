@@ -5,6 +5,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -57,7 +58,35 @@ static std::unique_ptr<Peer> make_peer(const std::string& name, const TrackerAdd
     return p;
 }
 
-static std::uint32_t seeders_of(const Peer& p, const std::string& name) {
+// Multicast mode: no tracker anywhere. Fast timings so tests take seconds.
+static DiscoveryConfig fast_discovery() {
+    DiscoveryConfig d;
+    d.port = static_cast<std::uint16_t>(40000 + ::getpid() % 20000);  // private to this test run
+    d.hello_interval = 200ms;
+    d.peer_timeout = 1500ms;
+    return d;
+}
+
+static std::unique_ptr<Peer> make_mcast_peer(const std::string& name) {
+    PeerConfig cfg;
+    cfg.port = 0;
+    cfg.folder = g_root / name;
+    cfg.discovery = fast_discovery();  // cfg.tracker left empty = multicast mode
+    auto p = std::make_unique<Peer>(cfg);
+    p->start();
+    return p;
+}
+
+static bool wait_until(const std::function<bool()>& cond, std::chrono::milliseconds limit) {
+    const auto end = std::chrono::steady_clock::now() + limit;
+    while (std::chrono::steady_clock::now() < end) {
+        if (cond()) return true;
+        std::this_thread::sleep_for(20ms);
+    }
+    return cond();
+}
+
+static std::uint32_t seeders_of(Peer& p, const std::string& name) {
     for (const auto& f : p.list())
         if (f.info.name == name) return f.seeders;
     return 0;
@@ -194,6 +223,75 @@ static void test_tracker_down() {
     CHECK_THROWS(std::runtime_error, p.list());
 }
 
+static void test_multicast_without_tracker() {
+    // No tracker is running at all: peers find each other by multicast,
+    // list/get ask the peers directly (LIST_FILES), downloads are parallel.
+    auto A = make_mcast_peer("MA");
+    auto B = make_mcast_peer("MB");
+    auto C = make_mcast_peer("MC");
+    CHECK(!A->uses_tracker());
+    CHECK(wait_until([&] { return A->peers().size() == 2 && B->peers().size() == 2 && C->peers().size() == 2; }, 3s));
+    for (const auto& p : B->peers()) {
+        CHECK(!p.addr.ip.empty());  // taken from the UDP packet's source address
+        CHECK(p.seconds_since_seen <= 1);
+        CHECK(p.addr.peer_id != B->peer_id());
+    }
+
+    const fs::path video = g_root / "outside" / "mvideo.bin";
+    write_random(video, 5 * kPieceSize + 5, 9);
+    const FileInfo info = A->share(video);
+    // LIST_FILES straight to A.
+    {
+        Socket conn = tcp_connect("127.0.0.1", A->port(), 2000);
+        const auto files = fetch_file_list(conn);
+        CHECK(files.size() == 1 && files[0].name == "mvideo.bin" && files[0].file_id == info.file_id);
+    }
+
+    // B lists the network (asks A and C) and downloads from A.
+    CHECK(seeders_of(*B, "mvideo.bin") == 1);
+    const GetResult rb = B->get("mvideo.bin");
+    CHECK(rb.stats.pieces_downloaded == 6);
+    CHECK(rb.stats.pieces_per_peer.size() == 1);
+    CHECK(rb.stats.pieces_per_peer.begin()->first.find(":" + std::to_string(A->port())) != std::string::npos);
+    CHECK(sha256_file(g_root / "MB" / "mvideo.bin") == info.file_id);
+
+    // C sees two seeders now and downloads from both in parallel.
+    CHECK(seeders_of(*C, "mvideo.bin") == 2);
+    const GetResult rc = C->get(Sha256::to_hex(info.file_id).substr(0, 8));
+    CHECK(sha256_file(g_root / "MC" / "mvideo.bin") == info.file_id);
+    std::uint32_t total = 0;
+    for (const auto& kv : rc.stats.pieces_per_peer) {
+        CHECK(kv.first.find(":" + std::to_string(A->port())) != std::string::npos ||
+              kv.first.find(":" + std::to_string(B->port())) != std::string::npos);
+        total += kv.second;
+    }
+    CHECK(total == 6);
+    CHECK(seeders_of(*A, "mvideo.bin") == 3);
+    CHECK_THROWS(std::runtime_error, C->get("not-there.bin"));
+
+    // BYE: A quits cleanly, the others drop it right away (timeout is 1.5 s).
+    const auto t = std::chrono::steady_clock::now();
+    A->stop();
+    CHECK(wait_until([&] { return B->peers().size() == 1 && C->peers().size() == 1; }, 3s));
+    CHECK(std::chrono::steady_clock::now() - t < 1000ms);
+
+    // Timeout: C crashes (no BYE); B drops it after ~1.5 s of silence.
+    C->stop(/*send_goodbye=*/false);
+    CHECK(B->peers().size() == 1);  // not yet
+    CHECK(wait_until([&] { return B->peers().empty(); }, 4s));
+    CHECK(seeders_of(*B, "mvideo.bin") == 1);  // only B itself now
+}
+
+static void test_bad_interface() {
+    PeerConfig cfg;
+    cfg.port = 0;
+    cfg.folder = g_root / "badiface";
+    cfg.discovery = fast_discovery();
+    cfg.discovery.iface = "no-such-iface0";
+    Peer p(cfg);
+    CHECK_THROWS(std::runtime_error, p.start());
+}
+
 static void test_resolve_query() {
     std::vector<FileListing> l = {
         {{Sha256::hash("1"), "a.txt", 1, 1}, 1},
@@ -214,6 +312,8 @@ int main() {
     g_root = fs::temp_directory_path() / ("p2p_net_test_" + std::to_string(::getpid()));
     fs::remove_all(g_root);
     test_resolve_query();
+    test_multicast_without_tracker();
+    test_bad_interface();
     test_three_peers();
     test_leave_on_quit();
     test_restart_reshares_folder();

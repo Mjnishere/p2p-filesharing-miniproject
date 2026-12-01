@@ -8,6 +8,7 @@
 #include "p2p/download_state.hpp"
 #include "p2p/file_io.hpp"
 #include "p2p/framing.hpp"
+#include "p2p/wire.hpp"
 
 namespace fs = std::filesystem;
 
@@ -54,6 +55,25 @@ Metainfo fetch_metainfo(const Socket& conn, const Sha256Digest& file_id) {
     // asked for; the final whole-file hash check then guarantees the content.
     if (meta.file_id != file_id) throw std::runtime_error("peer sent the .meta of a different file");
     return meta;
+}
+
+std::vector<FileInfo> fetch_file_list(const Socket& conn) {
+    send_message(conn, std::string(1, static_cast<char>(MessageType::ListFiles)));
+    std::string reply;
+    if (!recv_message(conn, reply) || reply.empty())
+        throw std::runtime_error("peer closed the connection without sending its file list");
+    if (static_cast<std::uint8_t>(reply[0]) != static_cast<std::uint8_t>(PieceStatus::Ok))
+        throw std::runtime_error("peer refused LIST_FILES: " + reply.substr(1));
+    const std::string body = reply.substr(1);
+    ByteReader r(body);
+    std::vector<FileInfo> files;
+    for (std::uint32_t n = r.u32(); n > 0; --n) {  // never pre-allocate from a sent count
+        FileInfo f = read_file_info(r);
+        if (!is_safe_filename(f.name)) throw std::runtime_error("peer sent an unsafe file name");
+        files.push_back(std::move(f));
+    }
+    r.expect_end();
+    return files;
 }
 
 bool decode_piece_request(const std::string& frame, PieceRequest& out) {
@@ -113,6 +133,15 @@ const SharedFile* PieceServer::find(const Sha256Digest& file_id) const {
 }
 
 std::string PieceServer::handle_request(const std::string& request) const {
+    if (request.size() == 1 &&
+        static_cast<std::uint8_t>(request[0]) == static_cast<std::uint8_t>(MessageType::ListFiles)) {
+        ByteWriter w;
+        const auto all = files();
+        w.u32(static_cast<std::uint32_t>(all.size()));
+        for (const SharedFile* f : all)
+            write_file_info(w, FileInfo{f->meta.file_id, f->meta.name, f->meta.size, f->meta.piece_count()});
+        return std::string(1, static_cast<char>(PieceStatus::Ok)) + w.data();
+    }
     if (request.size() == kMetaRequestSize &&
         static_cast<std::uint8_t>(request[0]) == static_cast<std::uint8_t>(MessageType::GetMeta)) {
         Sha256Digest id{};

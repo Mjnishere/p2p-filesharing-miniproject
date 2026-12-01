@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# demo_local.sh: 1 tracker + 3 peers on this machine, each peer with its
-# own port and folder.
+# demo_local.sh: 3 peers on this machine, each with its own port and folder.
 #
-#   scripts/demo_local.sh       automatic scenario: A shares, B downloads from
-#                               A, C downloads from A and B IN PARALLEL, A quits
-#                               (LEAVE) and vanishes from the tracker at once;
-#                               checks every copy's SHA-256, then stops all.
-#   scripts/demo_local.sh -i    same setup, then YOU drive peer C at a prompt.
+#   scripts/demo_local.sh             AFTER: peers find each other by UDP
+#                                     multicast. No tracker process at all.
+#   scripts/demo_local.sh --tracker   BEFORE: the old way, with a tracker.
+#   add -i                            you drive peer C at a prompt.
 #
-# Ports can be changed: TRACKER_PORT=7969 PORT_A=8001 scripts/demo_local.sh
+# Scenario: A shares a file, B downloads it from A, C downloads it from A
+# and B in parallel, A quits and the others drop it at once. Every copy's
+# SHA-256 is checked, then everything is stopped.
+#
+# Ports can be changed: PORT_A=8001 DISCOVERY_PORT=9199 scripts/demo_local.sh
 # Works with Linux bash and the bash 3.2 that ships with macOS.
 
 set -euo pipefail
@@ -18,11 +20,19 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/build"
 DEMO="${TMPDIR:-/tmp}/p2p-demo"
 TRACKER_PORT="${TRACKER_PORT:-6969}"
+DISCOVERY_PORT="${DISCOVERY_PORT:-9099}"
 PORT_A="${PORT_A:-7001}"
 PORT_B="${PORT_B:-7002}"
 PORT_C="${PORT_C:-7003}"
 INTERACTIVE=0
-[ "${1:-}" = "-i" ] && INTERACTIVE=1
+USE_TRACKER=0
+for arg in "$@"; do
+    case "$arg" in
+        -i) INTERACTIVE=1 ;;
+        --tracker) USE_TRACKER=1 ;;
+        *) echo "Usage: $0 [--tracker] [-i]"; exit 1 ;;
+    esac
+done
 
 step() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 
@@ -33,26 +43,14 @@ cmd() {
     printf '%s\n' "$*" >&"$fd"
 }
 
-# Wait (up to 15 s) until a line matching $2 appears in log file $1.
+# Wait until pattern $2 appears at least $3 times (default 1) in log $1.
 wait_for() {
-    local i
+    local i want="${3:-1}"
     for i in $(seq 1 150); do
-        grep -q -- "$2" "$1" 2>/dev/null && return 0
+        [ "$(grep -c -- "$2" "$1" 2>/dev/null || true)" -ge "$want" ] && return 0
         sleep 0.1
     done
     echo "Timed out waiting for \"$2\" in $1. Last lines:"
-    tail -20 "$1" || true
-    exit 1
-}
-
-# Wait until pattern $2 appears at least $3 times in log file $1.
-wait_for_count() {
-    local i
-    for i in $(seq 1 150); do
-        [ "$(grep -c -- "$2" "$1" 2>/dev/null || true)" -ge "$3" ] && return 0
-        sleep 0.1
-    done
-    echo "Timed out waiting for $3 x \"$2\" in $1"
     tail -20 "$1" || true
     exit 1
 }
@@ -71,26 +69,36 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [ "$USE_TRACKER" = 1 ]; then
+    MODE_ARGS=(--tracker "127.0.0.1:$TRACKER_PORT")
+    MODE_NAME="BEFORE: tracker on port $TRACKER_PORT"
+else
+    MODE_ARGS=(--discovery-port "$DISCOVERY_PORT")
+    MODE_NAME="AFTER: multicast discovery on 239.255.42.99:$DISCOVERY_PORT, no tracker"
+fi
+
 step "Building"
 cmake -S "$ROOT" -B "$BIN" >/dev/null
 cmake --build "$BIN" --target tracker peer -j >/dev/null
 
-step "Setting up $DEMO"
+step "Mode: $MODE_NAME"
 rm -rf "$DEMO"
 mkdir -p "$DEMO/peerA" "$DEMO/peerB" "$DEMO/peerC"
 head -c 8000000 /dev/urandom > "$DEMO/sample.bin"   # 8 MB = 31 pieces
-echo "Created sample.bin (8 MB) outside every peer's folder"
+echo "Created sample.bin (8 MB) outside every peer's folder, in $DEMO"
 
-step "Starting tracker on port $TRACKER_PORT"
-"$BIN/tracker" "$TRACKER_PORT" > "$DEMO/tracker.log" 2>&1 &
-PIDS+=($!)
-wait_for "$DEMO/tracker.log" "Tracker listening"
+if [ "$USE_TRACKER" = 1 ]; then
+    step "Starting tracker on port $TRACKER_PORT"
+    "$BIN/tracker" "$TRACKER_PORT" > "$DEMO/tracker.log" 2>&1 &
+    PIDS+=($!)
+    wait_for "$DEMO/tracker.log" "Tracker listening"
+fi
 
 # A peer reads its commands from a named pipe (FIFO); we keep the pipe open
 # on a file descriptor and write commands into it.
 start_peer() {  # name port
     mkfifo "$DEMO/$1.in"
-    "$BIN/peer" --port "$2" --dir "$DEMO/$1" --tracker "127.0.0.1:$TRACKER_PORT" \
+    "$BIN/peer" --port "$2" --dir "$DEMO/$1" "${MODE_ARGS[@]}" \
         < "$DEMO/$1.in" > "$DEMO/$1.log" 2>&1 &
     PIDS+=($!)
 }
@@ -102,6 +110,10 @@ start_peer peerB "$PORT_B"
 exec 4> "$DEMO/peerB.in"
 wait_for "$DEMO/peerA.log" "Type 'help'"
 wait_for "$DEMO/peerB.log" "Type 'help'"
+if [ "$USE_TRACKER" = 0 ]; then
+    wait_for "$DEMO/peerB.log" "\[E2\] discovered peer"
+    grep "\[E2\]" "$DEMO/peerB.log"
+fi
 
 step "Peer A: share sample.bin"
 cmd 3 "share $DEMO/sample.bin"
@@ -116,10 +128,10 @@ echo "B downloaded it and is now seeding it too"
 
 if [ "$INTERACTIVE" = 1 ]; then
     step "Your turn: you are peer C (port $PORT_C)"
-    echo "Tracker, A and B are running in the background. Try:"
-    echo "  list    peers    get sample.bin    quit"
+    echo "A and B are running in the background. Try:"
+    echo "  peers    list    get sample.bin    quit"
     echo "Logs: $DEMO/*.log"
-    "$BIN/peer" --port "$PORT_C" --dir "$DEMO/peerC" --tracker "127.0.0.1:$TRACKER_PORT"
+    "$BIN/peer" --port "$PORT_C" --dir "$DEMO/peerC" "${MODE_ARGS[@]}"
     exit 0
 fi
 
@@ -127,6 +139,10 @@ step "Starting peer C (port $PORT_C)"
 start_peer peerC "$PORT_C"
 exec 5> "$DEMO/peerC.in"
 wait_for "$DEMO/peerC.log" "Type 'help'"
+if [ "$USE_TRACKER" = 0 ]; then
+    wait_for "$DEMO/peerC.log" "\[E2\] discovered peer" 2
+    grep "\[E2\]" "$DEMO/peerC.log"
+fi
 cmd 5 "peers"
 wait_for "$DEMO/peerC.log" "LAST SEEN"
 
@@ -137,11 +153,18 @@ grep -A1 "Saved to" "$DEMO/peerC.log"
 cmd 5 "list"
 wait_for "$DEMO/peerC.log" "you have it"
 
-step "Peer A quits: it sends LEAVE, so the tracker forgets it immediately"
-cmd 3 "quit"
-wait_for "$DEMO/tracker.log" "LEAVE from"
+if [ "$USE_TRACKER" = 1 ]; then
+    step "Peer A quits: it sends LEAVE, so the tracker forgets it immediately"
+    cmd 3 "quit"
+    wait_for "$DEMO/tracker.log" "LEAVE from"
+else
+    step "Peer A quits: it multicasts BYE, so B and C drop it immediately"
+    cmd 3 "quit"
+    wait_for "$DEMO/peerC.log" "left (BYE)"
+    grep "left (BYE)" "$DEMO/peerB.log" "$DEMO/peerC.log" || true
+fi
 cmd 5 "peers"
-wait_for_count "$DEMO/peerC.log" "LAST SEEN" 2
+wait_for "$DEMO/peerC.log" "LAST SEEN" 2
 grep -A3 "LAST SEEN" "$DEMO/peerC.log" | tail -3
 
 step "Checking SHA-256 of every copy"
@@ -152,9 +175,11 @@ for f in "$DEMO/peerB/sample.bin" "$DEMO/peerC/sample.bin"; do
     if [ "$H" = "$ORIG" ]; then echo "MATCH     $f"; else echo "MISMATCH  $f"; OK=0; fi
 done
 
-for name in tracker peerA peerB peerC; do
+LOGS="peerA peerB peerC"
+[ "$USE_TRACKER" = 1 ] && LOGS="tracker $LOGS"
+for name in $LOGS; do
     step "$name log"
     cat "$DEMO/$name.log"
 done
 
-[ "$OK" = 1 ] && step "Demo passed: all copies identical ($ORIG)" || { step "Demo FAILED"; exit 1; }
+[ "$OK" = 1 ] && step "Demo passed ($MODE_NAME): all copies identical ($ORIG)" || { step "Demo FAILED"; exit 1; }

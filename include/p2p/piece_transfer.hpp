@@ -6,6 +6,8 @@
 //            server -> client : [status=0][piece bytes]
 //   GET_META client -> server : [type=2][file_id: 32 bytes]                           (33 bytes)
 //            server -> client : [status=0][.meta file text]
+//   LIST_FILES client -> server : [type=3]                                            (1 byte)
+//            server -> client : [status=0][count:u32] count x FileInfo
 //   Any error: [status!=0][error text]
 // The client names files by their SHA-256 file_id, never by path, so a
 // request cannot point anywhere outside the server's shared folder.
@@ -22,10 +24,11 @@
 #include "p2p/metainfo.hpp"
 #include "p2p/sha256.hpp"
 #include "p2p/socket.hpp"
+#include "p2p/types.hpp"
 
 namespace p2p {
 
-enum class MessageType : std::uint8_t { PieceRequest = 1, GetMeta = 2 };
+enum class MessageType : std::uint8_t { PieceRequest = 1, GetMeta = 2, ListFiles = 3 };
 
 enum class PieceStatus : std::uint8_t {
     Ok = 0,
@@ -53,6 +56,9 @@ std::string encode_meta_request(const Sha256Digest& file_id);
 // `file_id`. The reply is parsed and validated, and its file_id must equal
 // the one we asked for. Throws std::runtime_error otherwise.
 Metainfo fetch_metainfo(const Socket& conn, const Sha256Digest& file_id);
+
+// Client side of LIST_FILES: every file the peer on `conn` is sharing.
+std::vector<FileInfo> fetch_file_list(const Socket& conn);
 
 // ---------------- server ----------------
 

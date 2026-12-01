@@ -18,22 +18,6 @@ std::string key_of(const Sha256Digest& id) {
     return std::string(reinterpret_cast<const char*>(id.data()), id.size());
 }
 
-void write_file_info(ByteWriter& w, const FileInfo& f) {
-    w.digest(f.file_id);
-    w.str(f.name);
-    w.u64(f.size);
-    w.u32(f.piece_count);
-}
-
-FileInfo read_file_info(ByteReader& r) {
-    FileInfo f;
-    f.file_id = r.digest();
-    f.name = r.str();
-    f.size = r.u64();
-    f.piece_count = r.u32();
-    return f;
-}
-
 std::string ok_reply(const ByteWriter& body) {
     return std::string(1, static_cast<char>(TrackerStatus::Ok)) + body.data();
 }

@@ -1,7 +1,8 @@
 #pragma once
-// TEMPORARY: the tracker is a stop-gap for peer discovery. A later step
-// replaces it with UDP multicast discovery, where peers find each other on
-// the local network without any central server. See docs/PROTOCOL.md.
+// OPTIONAL (legacy): peers now find each other with UDP multicast
+// (discovery.hpp) by default. The tracker is kept as an alternative mode
+// (`peer --tracker HOST:PORT`) to compare "before" and "after", and for
+// networks where multicast is blocked. See docs/PROTOCOL.md.
 //
 // A tracker is a central "phone book": peers tell it which files they have
 // (announce), and other peers ask it who has a given file (lookup). The
@@ -30,6 +31,7 @@
 
 #include "p2p/sha256.hpp"
 #include "p2p/socket.hpp"
+#include "p2p/types.hpp"
 
 namespace p2p {
 
@@ -39,30 +41,6 @@ constexpr std::chrono::seconds kPeerTimeout{90};
 
 enum class TrackerMessage : std::uint8_t { Announce = 10, List = 11, Lookup = 12, Peers = 13, Leave = 14 };
 enum class TrackerStatus : std::uint8_t { Ok = 0, BadRequest = 1 };
-
-struct FileInfo {
-    Sha256Digest file_id{};
-    std::string name;
-    std::uint64_t size = 0;
-    std::uint32_t piece_count = 0;
-};
-
-struct PeerAddress {
-    std::string peer_id;  // random ID the peer picks at startup
-    std::string ip;
-    std::uint16_t port = 0;
-};
-
-struct FileListing {
-    FileInfo info;
-    std::uint32_t seeders = 0;
-};
-
-struct PeerListing {
-    PeerAddress addr;
-    std::uint32_t file_count = 0;
-    std::uint32_t seconds_since_seen = 0;
-};
 
 // The tracker's tables. Every method locks the mutex, so many connection
 // threads can use one TrackerState at the same time. Times are passed in

@@ -1,6 +1,7 @@
 # C++ build artifacts
 core-cpp/bin/
 core-cpp/obj/
+build/
 *.o
 *.a
 *.dSYM/
@@ -8,6 +9,7 @@ core-cpp/obj/
 # Runtime peer storage & data
 peer-data/
 **/peer-data/
+downloads/
 *.bin
 **/*.bin
 

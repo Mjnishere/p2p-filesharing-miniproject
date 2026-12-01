@@ -8,6 +8,8 @@
 //            server -> client : [status=0][.meta file text]
 //   LIST_FILES client -> server : [type=3]                                            (1 byte)
 //            server -> client : [status=0][count:u32] count x FileInfo
+//   PEERS_REQ / HELLO (types 4 and 5): peer discovery over TCP, handled by
+//            Discovery (see discovery.hpp), not by PieceServer.
 //   Any error: [status!=0][error text]
 // The client names files by their SHA-256 file_id, never by path, so a
 // request cannot point anywhere outside the server's shared folder.
@@ -28,7 +30,7 @@
 
 namespace p2p {
 
-enum class MessageType : std::uint8_t { PieceRequest = 1, GetMeta = 2, ListFiles = 3 };
+enum class MessageType : std::uint8_t { PieceRequest = 1, GetMeta = 2, ListFiles = 3, PeersRequest = 4, Hello = 5 };
 
 enum class PieceStatus : std::uint8_t {
     Ok = 0,

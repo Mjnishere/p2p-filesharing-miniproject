@@ -49,6 +49,9 @@ std::uint16_t local_port(const Socket& s);
 
 // IP address of the other end of a connected socket, e.g. "127.0.0.1".
 std::string remote_ip(const Socket& s);
+// Our own IP address on a connected socket: the address the other end
+// reached us at (useful to tell a peer "this is me").
+std::string local_ip(const Socket& s);
 
 // [CN] Give up on send()/recv() after `seconds` of no progress, so a peer
 // that stops responding can't block us forever. 0 = wait forever.

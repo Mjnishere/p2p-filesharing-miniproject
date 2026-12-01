@@ -161,6 +161,16 @@ std::string remote_ip(const Socket& s) {
     return buf;
 }
 
+std::string local_ip(const Socket& s) {
+    sockaddr_in addr{};
+    socklen_t len = sizeof(addr);
+    if (::getsockname(s.fd(), reinterpret_cast<sockaddr*>(&addr), &len) < 0)
+        throw_errno("getsockname");
+    char buf[INET_ADDRSTRLEN] = {};
+    if (::inet_ntop(AF_INET, &addr.sin_addr, buf, sizeof(buf)) == nullptr) throw_errno("inet_ntop");
+    return buf;
+}
+
 void set_timeouts(const Socket& s, int seconds) {
     timeval tv{};
     tv.tv_sec = seconds;

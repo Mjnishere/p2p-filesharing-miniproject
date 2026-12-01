@@ -33,6 +33,7 @@ struct PeerListing {
     PeerAddress addr;
     std::uint32_t file_count = 0;
     std::uint32_t seconds_since_seen = 0;
+    std::string found_via;  // discovery mode: "multicast", "broadcast" or "connect" (not sent on the wire)
 };
 
 // FileInfo on the wire: [file_id:32][name:str][size:u64][piece_count:u32]

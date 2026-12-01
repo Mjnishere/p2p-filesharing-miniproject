@@ -1,8 +1,9 @@
 #pragma once
 // A peer is server and client at once:
 //   - a TcpService thread serves pieces, .meta files and file lists,
-//   - peer discovery runs in the background: UDP multicast by default
-//     (no server needed), or the optional tracker (--tracker HOST:PORT),
+//   - peer discovery runs in the background: UDP multicast + broadcast by
+//     default, plus "connect ip:port" to a known peer when both are
+//     blocked (no server needed), or the optional tracker (--tracker HOST:PORT),
 //   - the caller's thread runs commands (share / list / get / peers).
 
 #include <atomic>
@@ -16,6 +17,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "p2p/common.hpp"
@@ -35,6 +37,7 @@ struct PeerConfig {
     // Set = legacy tracker mode. Empty (default) = multicast discovery.
     std::optional<TrackerAddress> tracker;
     DiscoveryConfig discovery;                    // used in multicast mode
+    std::vector<std::string> connect;             // "ip:port" of peers to ask for their peer list at start
     std::chrono::milliseconds announce_interval = kAnnounceInterval;  // tracker mode
     std::size_t max_parallel_peers = 4;
     std::function<void(const std::string&)> log;  // status messages (may be called from any thread)
@@ -87,6 +90,12 @@ public:
     // max_parallel_peers holders at once, then start seeding it.
     GetResult get(const std::string& query);
 
+    // Discovery mode: ask the peer at "ip:port" for its peer table and add
+    // everyone (see Discovery::connect). Throws in tracker mode or on errors.
+    ConnectResult connect(const std::string& address);
+    // UDP broadcast addresses in use (empty in tracker mode).
+    std::vector<std::string> broadcast_targets() const;
+
     // Tracker mode: tell the tracker what we share now. Returns false if it
     // is unreachable. Multicast mode: nothing to do, returns true.
     bool announce_now();
@@ -96,12 +105,14 @@ private:
     GetResult download_from(const FileInfo& wanted, std::vector<PeerAddress> holders);
     void announce_loop();
     void say(const std::string& msg) const;
+    void serve(const Socket& conn);
 
     PeerConfig cfg_;
     std::string peer_id_;
     PieceServer files_;
     TcpService service_;
     std::unique_ptr<Discovery> discovery_;  // multicast mode only
+    std::atomic<bool> discovery_ready_{false};  // server threads may use discovery_
     bool started_ = false;
 
     // tracker mode
@@ -117,6 +128,9 @@ FileInfo to_file_info(const Metainfo& m);
 // Pick the file a "get" query refers to. Throws std::runtime_error if
 // nothing matches or the query is ambiguous.
 FileInfo resolve_query(const std::vector<FileListing>& listing, const std::string& query);
+
+// Parse "host:port" (the port is required). Throws std::invalid_argument.
+std::pair<std::string, std::uint16_t> parse_host_port(const std::string& text);
 
 // 16 random hex characters.
 std::string make_peer_id();

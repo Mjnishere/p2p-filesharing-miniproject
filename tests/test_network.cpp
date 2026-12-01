@@ -7,6 +7,7 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -282,6 +283,92 @@ static void test_multicast_without_tracker() {
     CHECK(seeders_of(*B, "mvideo.bin") == 1);  // only B itself now
 }
 
+// Thread-safe log capture (discovery logs from several threads).
+struct LogCapture {
+    std::mutex mu;
+    std::string text;
+    bool has(const std::string& needle) {
+        std::lock_guard<std::mutex> lock(mu);
+        return text.find(needle) != std::string::npos;
+    }
+};
+
+static std::unique_ptr<Peer> make_connect_peer(const std::string& name, LogCapture& log,
+                                               const std::vector<std::string>& connect) {
+    PeerConfig cfg;
+    cfg.port = 0;
+    cfg.folder = g_root / name;
+    cfg.discovery = fast_discovery();
+    cfg.discovery.multicast = false;  // simulate a network that blocks both
+    cfg.discovery.broadcast = false;
+    cfg.discovery.sync_interval = 500ms;
+    cfg.connect = connect;
+    cfg.log = [&log](const std::string& m) {
+        std::lock_guard<std::mutex> lock(log.mu);
+        log.text += m + "\n";
+    };
+    auto p = std::make_unique<Peer>(cfg);
+    p->start();
+    return p;
+}
+
+static void test_connect_without_multicast() {
+    // Multicast AND broadcast off. B connects to A; C connects ONLY to B,
+    // and still learns A from B's peer list; A learns C from C's HELLO.
+    LogCapture la, lb, lc;
+    auto A = make_connect_peer("KA", la, {});
+    auto B = make_connect_peer("KB", lb, {"127.0.0.1:" + std::to_string(A->port())});
+    auto C = make_connect_peer("KC", lc, {"127.0.0.1:" + std::to_string(B->port())});
+    CHECK(A->broadcast_targets().empty());
+    CHECK(wait_until([&] { return A->peers().size() == 2 && B->peers().size() == 2 && C->peers().size() == 2; }, 3s));
+    for (const auto& p : C->peers()) CHECK(p.found_via == "connect");
+    CHECK(lc.has("[E2] discovered peer " + A->peer_id() + " at 127.0.0.1:" + std::to_string(A->port()) +
+                 " via connect (listed by " + B->peer_id() + ")"));
+    CHECK(lc.has("[E2] connected to 127.0.0.1:" + std::to_string(B->port())));
+    CHECK(la.has("[E2] discovered peer " + C->peer_id()));
+    CHECK(la.has("[E2] discovered peer " + B->peer_id()));
+
+    // Nobody expires while everyone is alive (timeout 1.5 s; TCP keep-alive
+    // HELLOs and the 500 ms re-sync keep the tables fresh).
+    std::this_thread::sleep_for(4s);
+    CHECK(A->peers().size() == 2 && B->peers().size() == 2 && C->peers().size() == 2);
+    CHECK(!la.has("silent too long") && !lb.has("silent too long") && !lc.has("silent too long"));
+
+    // The tables are enough for list/get: C downloads from A, whom it never
+    // connected to itself.
+    const fs::path f = g_root / "outside" / "kfile.bin";
+    write_random(f, 2 * kPieceSize + 9, 11);
+    const FileInfo info = A->share(f);
+    const GetResult rc = C->get("kfile.bin");
+    CHECK(sha256_file(g_root / "KC" / "kfile.bin") == info.file_id);
+    CHECK(rc.stats.pieces_per_peer.count("127.0.0.1:" + std::to_string(A->port())) == 1);
+
+    // The connect command at runtime: D asks A, learns B and C.
+    LogCapture ld;
+    auto D = make_connect_peer("KD", ld, {});
+    CHECK(D->peers().empty());
+    const ConnectResult r = D->connect("127.0.0.1:" + std::to_string(A->port()));
+    CHECK(r.peer_id == A->peer_id() && r.learned == 3);
+    CHECK(wait_until([&] { return D->peers().size() == 3 && B->peers().size() == 3 && C->peers().size() == 3; }, 3s));
+    CHECK_THROWS(std::invalid_argument, D->connect("nonsense"));
+    CHECK_THROWS(std::invalid_argument, D->connect("127.0.0.1:99999"));
+    {
+        std::uint16_t dead;
+        { Socket s = tcp_listen(0); dead = local_port(s); }
+        CHECK_THROWS(std::runtime_error, D->connect("127.0.0.1:" + std::to_string(dead)));
+    }
+    D->stop();
+
+    // A crashes. No BYE can reach anyone (UDP is off); B and C drop it after
+    // the timeout, and gossip between B and C must not bring it back.
+    A->stop(/*send_goodbye=*/false);
+    CHECK(wait_until([&] { return B->peers().size() == 1 && C->peers().size() == 1; }, 5s));
+    CHECK(lb.has(A->peer_id() + " at 127.0.0.1:" + std::to_string(A->port()) + " left (silent too long)"));
+    std::this_thread::sleep_for(1500ms);  // three more re-sync rounds
+    CHECK(B->peers().size() == 1 && C->peers().size() == 1);
+    CHECK(B->peers()[0].addr.peer_id == C->peer_id());
+}
+
 static void test_bad_interface() {
     PeerConfig cfg;
     cfg.port = 0;
@@ -313,6 +400,7 @@ int main() {
     fs::remove_all(g_root);
     test_resolve_query();
     test_multicast_without_tracker();
+    test_connect_without_multicast();
     test_bad_interface();
     test_three_peers();
     test_leave_on_quit();

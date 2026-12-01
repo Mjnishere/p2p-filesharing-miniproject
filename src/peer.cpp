@@ -2,12 +2,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <random>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
 #include <utility>
 
+#include "p2p/framing.hpp"
 #include "p2p/sha256.hpp"
 #include "p2p/socket.hpp"
 
@@ -56,6 +58,16 @@ FileInfo resolve_query(const std::vector<FileListing>& listing, const std::strin
     throw std::runtime_error("no file \"" + query + "\" on the network (try 'list')");
 }
 
+std::pair<std::string, std::uint16_t> parse_host_port(const std::string& text) {
+    const auto colon = text.rfind(':');
+    const std::string host = colon == std::string::npos ? "" : text.substr(0, colon);
+    char* end = nullptr;
+    const long port = colon == std::string::npos ? 0 : std::strtol(text.c_str() + colon + 1, &end, 10);
+    if (host.empty() || port <= 0 || port > 65535 || end == nullptr || *end != '\0')
+        throw std::invalid_argument("bad address \"" + text + "\" (expected ip:port, e.g. 192.168.1.20:6881)");
+    return {host, static_cast<std::uint16_t>(port)};
+}
+
 // ---------------- Peer ----------------
 
 Peer::Peer(PeerConfig config) : cfg_(std::move(config)), peer_id_(make_peer_id()) {}
@@ -72,7 +84,7 @@ void Peer::start() {
     files_.add_folder(cfg_.folder);
     // [OS] The server runs in its own threads, so we keep serving pieces to
     // others while this thread waits for the user's next command.
-    service_.start(cfg_.port, [this](const Socket& conn) { files_.serve_connection(conn); });
+    service_.start(cfg_.port, [this](const Socket& conn) { serve(conn); });
     started_ = true;
 
     if (uses_tracker()) {
@@ -82,8 +94,10 @@ void Peer::start() {
     }
     discovery_ = std::make_unique<Discovery>(cfg_.discovery, peer_id_, port(), [this](const DiscoveryEvent& e) {
         const std::string who = e.peer.peer_id + " at " + e.peer.ip + ":" + std::to_string(e.peer.tcp_port);
+        std::string how = std::string("via ") + to_string(e.peer.via);
+        if (!e.peer.learned_from.empty()) how += " (listed by " + e.peer.learned_from + ")";
         switch (e.kind) {
-            case DiscoveryEvent::Kind::Discovered: say("[E2] discovered peer " + who); break;
+            case DiscoveryEvent::Kind::Discovered: say("[E2] discovered peer " + who + " " + how); break;
             case DiscoveryEvent::Kind::Left: say("[E2] peer " + who + " left (BYE)"); break;
             case DiscoveryEvent::Kind::TimedOut: say("[E2] peer " + who + " left (silent too long)"); break;
         }
@@ -95,6 +109,50 @@ void Peer::start() {
         started_ = false;
         throw;
     }
+    discovery_ready_ = true;
+
+    // --connect: ask these peers for their peer tables now. A failure is not
+    // fatal: the address is remembered and retried while we know nobody.
+    for (const std::string& addr : cfg_.connect) {
+        const auto hp = parse_host_port(addr);
+        discovery_->remember(hp.first, hp.second);
+        try {
+            const ConnectResult r = discovery_->connect(hp.first, hp.second);
+            say("[E2] connected to " + addr + " (peer " + r.peer_id + "): learned " + std::to_string(r.learned) +
+                " new peer(s)");
+        } catch (const std::exception& e) {
+            say("[E2] could not connect to " + addr + ": " + e.what() + " (will retry)");
+        }
+    }
+}
+
+void Peer::serve(const Socket& conn) {
+    // [CN] One TCP port, two kinds of message: discovery (PEERS_REQ, HELLO)
+    // goes to Discovery, everything else (pieces, .meta, file lists) to
+    // the PieceServer. The first byte of each frame says which.
+    std::string request;
+    std::string from, local;
+    try {
+        from = remote_ip(conn);
+        local = local_ip(conn);
+    } catch (const std::exception&) {
+        return;
+    }
+    while (recv_message(conn, request)) {
+        std::optional<std::string> reply;
+        if (discovery_ready_) reply = discovery_->handle_tcp(request, from, local);
+        send_message(conn, reply ? *reply : files_.handle_request(request));
+    }
+}
+
+ConnectResult Peer::connect(const std::string& address) {
+    if (!discovery_ready_) throw std::runtime_error("connect works only without --tracker");
+    const auto hp = parse_host_port(address);
+    return discovery_->connect(hp.first, hp.second);
+}
+
+std::vector<std::string> Peer::broadcast_targets() const {
+    return discovery_ready_ ? discovery_->broadcast_targets() : std::vector<std::string>{};
 }
 
 void Peer::stop(bool send_goodbye) {
@@ -114,7 +172,7 @@ void Peer::stop(bool send_goodbye) {
             }
         }
     } else if (discovery_) {
-        discovery_->stop(send_goodbye);  // BYE
+        discovery_->stop(send_goodbye);  // BYE (multicast + broadcast)
     }
     service_.stop();
     started_ = false;
@@ -237,7 +295,8 @@ std::vector<PeerListing> Peer::peers() const {
     const auto now = DiscoveryClock::now();
     for (const DiscoveredPeer& d : discovery_->peers()) {
         const auto age = std::chrono::duration_cast<std::chrono::seconds>(now - d.last_seen).count();
-        out.push_back({{d.peer_id, d.ip, d.tcp_port}, 0, static_cast<std::uint32_t>(std::max<long long>(0, age))});
+        out.push_back({{d.peer_id, d.ip, d.tcp_port}, 0, static_cast<std::uint32_t>(std::max<long long>(0, age)),
+                       to_string(d.via)});
     }
     return out;
 }

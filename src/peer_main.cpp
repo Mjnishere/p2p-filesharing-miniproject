@@ -2,13 +2,18 @@
 // command prompt. Seeding keeps running in the background while you type.
 //
 // Usage: peer [--port N] [--dir FOLDER] [--iface NAME|IP] [--discovery-port N]
+//             [--connect IP:PORT]... [--no-multicast] [--no-broadcast]
 //             [--tracker HOST:PORT]
-//   Default: find peers automatically with UDP multicast (239.255.42.99:9099).
+//   Default: find peers automatically with UDP multicast (239.255.42.99:9099)
+//   and subnet broadcast (e.g. 192.168.1.255:9099) at the same time.
+//   --connect asks a known peer for its peer list (works when multicast and
+//   broadcast are both blocked); may be given several times.
+//   --no-multicast / --no-broadcast switch one channel off (to test fallbacks).
 //   --tracker switches to the old tracker mode instead (before/after demo).
-//   --iface picks the network interface for multicast (e.g. eth0, en0, or
-//   an IP address) on machines with several.
+//   --iface picks the network interface (e.g. eth0, en0, or an IP address)
+//   on machines with several.
 //
-// Commands: share <file> | list | get <file_id or name> | peers | help | quit
+// Commands: share <file> | list | get <file_id or name> | peers | connect <ip:port> | help | quit
 
 #include <unistd.h>
 
@@ -94,7 +99,8 @@ void print_help() {
         "  share <file>             make a .meta for <file> and start seeding it\n"
         "  list                     files available on the network\n"
         "  get <file_id or name>    download a file (then seed it)\n"
-        "  peers                    peers the tracker knows about\n"
+        "  peers                    known peers, and how each was found\n"
+        "  connect <ip:port>        ask that peer for its peer list (when multicast/broadcast are blocked)\n"
         "  help                     this message\n"
         "  quit                     stop seeding and exit");
 }
@@ -128,10 +134,12 @@ void cmd_peers(p2p::Peer& peer) {
     }
     s << std::left << std::setw(18) << "PEER ID" << std::setw(22) << "ADDRESS";
     if (tracker) s << std::setw(7) << "FILES";
+    else s << std::setw(11) << "FOUND VIA";
     s << "LAST SEEN";
     for (const auto& p : peers) {
         s << "\n" << std::setw(18) << p.addr.peer_id << std::setw(22) << (p.addr.ip + ":" + std::to_string(p.addr.port));
         if (tracker) s << std::setw(7) << p.file_count;
+        else s << std::setw(11) << p.found_via;
         s << p.seconds_since_seen << "s ago" << (p.addr.peer_id == peer.peer_id() ? "  (you)" : "");
     }
     out(s.str());
@@ -149,9 +157,13 @@ int main(int argc, char** argv) {
         else if (a == "--iface" && i + 1 < argc) cfg.discovery.iface = argv[++i];
         else if (a == "--discovery-port" && i + 1 < argc)
             cfg.discovery.port = static_cast<std::uint16_t>(std::atoi(argv[++i]));
+        else if (a == "--connect" && i + 1 < argc) cfg.connect.push_back(argv[++i]);
+        else if (a == "--no-multicast") cfg.discovery.multicast = false;
+        else if (a == "--no-broadcast") cfg.discovery.broadcast = false;
         else {
             std::cerr << "Usage: " << argv[0]
-                      << " [--port N] [--dir FOLDER] [--iface NAME|IP] [--discovery-port N] [--tracker HOST:PORT]\n";
+                      << " [--port N] [--dir FOLDER] [--iface NAME|IP] [--discovery-port N]\n"
+                         "            [--connect IP:PORT]... [--no-multicast] [--no-broadcast] [--tracker HOST:PORT]\n";
             return 1;
         }
     }
@@ -160,13 +172,22 @@ int main(int argc, char** argv) {
     g_stdout_tty = ::isatty(STDOUT_FILENO) != 0;
 
     try {
+        for (const auto& c : cfg.connect) p2p::parse_host_port(c);  // reject typos before starting
         p2p::Peer peer(cfg);
         out("Starting peer: hashing files in " + cfg.folder.string() + " ...");
         peer.start();
-        const std::string mode =
-            cfg.tracker ? "tracker " + cfg.tracker->host + ":" + std::to_string(cfg.tracker->port)
-                        : "multicast discovery " + cfg.discovery.group + ":" + std::to_string(cfg.discovery.port) +
-                              (cfg.discovery.iface.empty() ? "" : " on " + cfg.discovery.iface);
+        std::string mode;
+        if (cfg.tracker) {
+            mode = "tracker " + cfg.tracker->host + ":" + std::to_string(cfg.tracker->port);
+        } else {
+            const std::string port = ":" + std::to_string(cfg.discovery.port);
+            std::string bcast;
+            for (const auto& b : peer.broadcast_targets()) bcast += (bcast.empty() ? "" : ", ") + b + port;
+            mode = "discovery: multicast " + (cfg.discovery.multicast ? cfg.discovery.group + port : "OFF") +
+                   ", broadcast " +
+                   (!cfg.discovery.broadcast ? "OFF" : bcast.empty() ? "(no broadcast-capable interface)" : bcast) +
+                   (cfg.discovery.iface.empty() ? "" : ", on " + cfg.discovery.iface);
+        }
         out("Peer " + peer.peer_id() + " on port " + std::to_string(peer.port()) + ", sharing " +
             std::to_string(peer.local_files().size()) + " file(s) from " + cfg.folder.string() + ", " + mode);
         out("Type 'help' for commands.");
@@ -207,6 +228,11 @@ int main(int argc, char** argv) {
                     s << "\nNow seeding it.";
                     out(s.str());
                 } else if (cmd == "peers") cmd_peers(peer);
+                else if (cmd == "connect" && !arg.empty()) {
+                    const p2p::ConnectResult r = peer.connect(arg);
+                    out("Connected to peer " + r.peer_id + ": learned " + std::to_string(r.learned) +
+                        " new peer(s). Type 'peers' to see them.");
+                }
                 else out("Unknown command or missing argument. Type 'help'.");
             } catch (const std::exception& e) {
                 out(std::string("Error: ") + e.what());

@@ -96,7 +96,7 @@ std::vector<PeerListing> TrackerState::list_peers(Clock::time_point now) {
     for (const auto& kv : peers_) {
         const auto age = std::chrono::duration_cast<std::chrono::seconds>(now - kv.second.last_seen);
         out.push_back({kv.second.addr, static_cast<std::uint32_t>(kv.second.files.size()),
-                       static_cast<std::uint32_t>(age.count())});
+                       static_cast<std::uint32_t>(age.count()), "tracker"});
     }
     std::sort(out.begin(), out.end(), [](const PeerListing& a, const PeerListing& b) {
         return a.addr.port != b.addr.port ? a.addr.port < b.addr.port : a.addr.ip < b.addr.ip;

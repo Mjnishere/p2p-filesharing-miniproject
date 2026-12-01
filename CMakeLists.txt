@@ -17,6 +17,7 @@ find_package(Threads REQUIRED)
 # Core library: all reusable code goes here so programs and tests link it.
 add_library(p2p_core
   src/version.cpp
+  src/platform.cpp
   src/socket.cpp
   src/framing.cpp
   src/sha256.cpp

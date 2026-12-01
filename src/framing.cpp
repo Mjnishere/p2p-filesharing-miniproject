@@ -1,5 +1,7 @@
 #include "p2p/framing.hpp"
 
+#include "p2p/platform.hpp"
+
 #include <arpa/inet.h>
 #include <sys/socket.h>
 
@@ -15,9 +17,9 @@ void send_all(const Socket& s, const void* data, std::size_t len) {
     // [CN] TCP is a byte stream: send() may accept only part of the buffer
     // (e.g. when the kernel send buffer is full), so we loop until done.
     while (len > 0) {
-        // [OS] MSG_NOSIGNAL: if the peer has gone away, return EPIPE instead
-        // of the kernel killing our process with SIGPIPE.
-        ssize_t n = ::send(s.fd(), p, len, MSG_NOSIGNAL);
+        // [OS] If the peer has gone away we want EPIPE, not SIGPIPE killing
+        // the process: MSG_NOSIGNAL on Linux, SO_NOSIGPIPE on macOS.
+        ssize_t n = ::send(s.fd(), p, len, platform::kSendFlags);
         if (n < 0) {
             if (errno == EINTR) continue;
             throw std::runtime_error(std::string("send: ") + std::strerror(errno));

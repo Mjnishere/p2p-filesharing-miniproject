@@ -1,5 +1,6 @@
 #include "p2p/sha256.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 namespace p2p {

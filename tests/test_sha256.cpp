@@ -1,4 +1,5 @@
 // SHA-256 against official test vectors (FIPS 180-4 / NIST examples).
+#include <algorithm>
 #include <string>
 
 #include "check.hpp"

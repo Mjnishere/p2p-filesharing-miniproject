@@ -1,5 +1,6 @@
 #include "p2p/file_transfer.hpp"
 
+#include <algorithm>
 #include <array>
 #include <fstream>
 #include <stdexcept>

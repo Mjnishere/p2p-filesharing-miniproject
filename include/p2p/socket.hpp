@@ -13,7 +13,9 @@ namespace p2p {
 class Socket {
 public:
     Socket() = default;
-    explicit Socket(int fd) : fd_(fd) {}
+    // Takes ownership of `fd`. On macOS also sets SO_NOSIGPIPE, so every
+    // socket in the program is protected from SIGPIPE (see platform.hpp).
+    explicit Socket(int fd);
     ~Socket();
 
     // [OOP] Move-only: copying would mean two objects closing the same fd.

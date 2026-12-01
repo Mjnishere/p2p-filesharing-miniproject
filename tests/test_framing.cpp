@@ -134,6 +134,22 @@ static void test_tcp_loopback() {
     server.join();
 }
 
+static void test_send_to_closed_peer_throws() {
+    // Without SIGPIPE protection (MSG_NOSIGNAL / SO_NOSIGPIPE) this test
+    // would kill the whole test process instead of failing politely.
+    p2p::Socket a, b;
+    make_pair(a, b);
+    b.close();
+    bool threw = false;
+    try {
+        // Keep writing: the first send may still succeed into the buffer.
+        for (int i = 0; i < 100; ++i) p2p::send_message(a, std::string(4096, 'x'));
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    CHECK(threw);
+}
+
 static void test_socket_move() {
     p2p::Socket a, b;
     make_pair(a, b);
@@ -152,6 +168,7 @@ int main() {
     test_oversized_length_rejected();
     test_truncated_message();
     test_tcp_loopback();
+    test_send_to_closed_peer_throws();
     test_socket_move();
     if (g_failures == 0) std::cout << "All framing tests passed\n";
     return g_failures == 0 ? 0 : 1;

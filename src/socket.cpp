@@ -1,5 +1,7 @@
 #include "p2p/socket.hpp"
 
+#include "p2p/platform.hpp"
+
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -19,6 +21,17 @@ namespace {
     throw std::runtime_error(what + ": " + std::strerror(errno));
 }
 }  // namespace
+
+Socket::Socket(int fd) : fd_(fd) {
+    // Every socket (from socket(), accept() or socketpair()) passes through
+    // here, so this one call covers them all.
+    if (fd_ >= 0 && !platform::disable_sigpipe(fd_)) {
+        const int saved = errno;
+        close();
+        errno = saved;
+        throw_errno("setsockopt(SO_NOSIGPIPE)");
+    }
+}
 
 Socket::~Socket() { close(); }
 

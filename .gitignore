@@ -1,8 +1,8 @@
-# Build output
 build/
 
-# Files downloaded by file_client
+# Files downloaded by file_client / default peer folder
 downloads/
+peer-data/
 
 # Local assistant notes (kept on disk, not uploaded)
 CLAUDE.md

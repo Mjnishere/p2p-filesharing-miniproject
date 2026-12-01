@@ -6,6 +6,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -108,6 +109,23 @@ Socket tcp_connect(const std::string& host, std::uint16_t port) {
     }
     ::freeaddrinfo(res);
     throw std::runtime_error("connect to " + host + ":" + port_str + ": " + last_err);
+}
+
+std::string remote_ip(const Socket& s) {
+    sockaddr_in addr{};
+    socklen_t len = sizeof(addr);
+    if (::getpeername(s.fd(), reinterpret_cast<sockaddr*>(&addr), &len) < 0)
+        throw_errno("getpeername");
+    char buf[INET_ADDRSTRLEN] = {};
+    if (::inet_ntop(AF_INET, &addr.sin_addr, buf, sizeof(buf)) == nullptr) throw_errno("inet_ntop");
+    return buf;
+}
+
+void set_timeouts(const Socket& s, int seconds) {
+    timeval tv{};
+    tv.tv_sec = seconds;
+    ::setsockopt(s.fd(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(s.fd(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
 std::uint16_t local_port(const Socket& s) {

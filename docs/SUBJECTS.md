@@ -7,40 +7,68 @@ Where each CS subject shows up in the code. Format: `file:line` — what it is.
 - include/p2p/socket.hpp:35 — listening TCP socket on 0.0.0.0:port
 - include/p2p/socket.hpp:39 — accept(): blocking wait for a client connection
 - include/p2p/socket.hpp:42 — connect() to host:port
-- src/socket.cpp:56 — AF_INET + SOCK_STREAM = IPv4 TCP
-- src/socket.cpp:60 — SO_REUSEADDR and the TIME_WAIT state
-- src/socket.cpp:68 — htons(): host to network byte order
-- src/socket.cpp:72 — listen() backlog and the TCP 3-way handshake
-- src/socket.cpp:88 — name resolution with getaddrinfo()
+- include/p2p/socket.hpp:51 — send/recv timeouts (SO_RCVTIMEO/SO_SNDTIMEO) against silent peers
+- src/socket.cpp:57 — AF_INET + SOCK_STREAM = IPv4 TCP
+- src/socket.cpp:61 — SO_REUSEADDR and the TIME_WAIT state
+- src/socket.cpp:69 — htons(): host to network byte order
+- src/socket.cpp:73 — listen() backlog and the TCP 3-way handshake
+- src/socket.cpp:89 — name resolution with getaddrinfo()
 - src/framing.cpp:17 — TCP is a byte stream: handling partial send()
-- src/framing.cpp:35 — partial recv(): one message split across segments
-- src/framing.cpp:59 — 4-byte big-endian length prefix (message framing)
-- src/framing.cpp:69 — ntohl(): network to host byte order
-- include/p2p/file_transfer.hpp:4 — application-layer file transfer protocol (header, data blocks, hash trailer)
-- src/file_transfer.cpp:24 — 64-bit big-endian size encoding (no standard htonll)
+- src/framing.cpp:36 — partial recv(): one message split across segments
+- src/framing.cpp:61 — 4-byte big-endian length prefix (message framing)
+- src/framing.cpp:71 — ntohl(): network to host byte order
+- src/wire.cpp:7 — binary serialization of structured messages (big-endian, length-prefixed strings)
+- include/p2p/piece_transfer.hpp:4 — peer protocol: PIECE and GET_META messages
+- src/piece_transfer.cpp:40 — 32-bit piece index encoded big-endian
+- include/p2p/tracker.hpp:10 — tracker protocol (temporary): ANNOUNCE / LIST / LOOKUP / PEERS
 
 ## [OS] Operating Systems
 - include/p2p/common.hpp:12 — fixed-size file pieces (block-based file I/O)
 - include/p2p/socket.hpp:11 — sockets are file descriptors in the kernel fd table
 - include/p2p/platform.hpp:12 — SIGPIPE: MSG_NOSIGNAL (Linux) vs SO_NOSIGPIPE (macOS)
-- src/socket.cpp:50 — close() system call releases the fd
-- src/socket.cpp:82 — EINTR: system call interrupted by a signal, so retry
+- src/socket.cpp:51 — close() system call releases the fd
+- src/socket.cpp:83 — EINTR: system call interrupted by a signal, so retry
 - src/framing.cpp:20 — send() returns EPIPE instead of the process being killed
 - src/tcp_server.cpp:23 — iterative (single-threaded) server model
-- src/file_transfer.cpp:38 — path-traversal defence: only bare file names allowed
-- src/file_transfer.cpp:81 — streaming file I/O with one fixed 64 KiB buffer (O(1) memory)
-- src/file_transfer.cpp:164 — atomic rename(): .part file becomes final only when complete
+- src/metainfo.cpp:76 — path-traversal defence: only bare file names allowed
+- src/file_io.cpp:74 — ftruncate() and sparse files (pre-sizing the download)
+- src/file_io.cpp:80 — pread()/pwrite(): positional I/O without a shared file offset
+- src/file_io.cpp:133 — atomic rename() for crash-safe file replacement
+- src/piece_transfer.cpp:145 — server reads one piece with pread() at index × piece_size
+- src/piece_transfer.cpp:199 — .part file sized to the final length up front
+- src/piece_transfer.cpp:268 — client writes a verified piece in place with pwrite()
+- src/piece_transfer.cpp:290 — .part renamed to the final name only when complete
+- include/p2p/piece_transfer.hpp:97 — mutex protects the shared-file index from concurrent threads
+- src/tcp_service.cpp:25 — poll() with a timeout (portable; no Linux-only epoll) so stop() never hangs
+- src/tcp_service.cpp:45 — thread-per-connection server
+- include/p2p/tcp_service.hpp:47 — mutex + condition variable: stop() waits for all connection threads
+- src/peer.cpp:71 — server threads keep seeding while the main thread runs commands
+- src/peer.cpp:94 — condition_variable::wait_for: periodic announce that wakes instantly on stop
+- include/p2p/tracker.hpp:104 — one mutex guards both tracker tables (multi-threaded server)
 
 ## [DAA] Design & Analysis of Algorithms
 - src/sha256.cpp:37 — SHA-256 compression function: O(n) time, O(1) memory hashing
+- src/metainfo.cpp:90 — overflow-safe ceiling division for the piece count
+- src/metainfo.cpp:117 — single pass computes every piece hash and the whole-file hash
+- src/piece_transfer.cpp:264 — verify each piece before writing; a bad piece costs one re-download
+- src/peer.cpp:150 — random shuffle of seeders spreads load across peers
+- src/tracker.cpp:64 — lazy expiry: sweep stale peers at the start of each operation
 
 ## [DS] Data Structures
-- include/p2p/sha256.hpp:36 — fixed 64-byte block buffer for streaming input
+- include/p2p/sha256.hpp:38 — fixed 64-byte block buffer for streaming input
+- include/p2p/bitfield.hpp:10 — bitfield: packed bit array, one bit per piece
+- include/p2p/metainfo.hpp:39 — metainfo record with a vector of piece hashes (O(1) lookup by index)
+- include/p2p/piece_transfer.hpp:95 — hash map from file ID to shared file (O(1) average lookup)
+- include/p2p/tracker.hpp:101 — two hash maps (peer → files, file → set of peers) for O(1) lookups both ways
 
 ## [DBMS] Database Management Systems
-- (none yet)
+- src/piece_transfer.cpp:170 — write data first, then an atomic "commit record" (the bitfield)
+- src/piece_transfer.cpp:201 — crash recovery: re-verify every piece the saved state claims
 
 ## [OOP] Object-Oriented Programming
 - include/p2p/socket.hpp:9 — RAII: destructor closes the socket automatically
 - include/p2p/socket.hpp:21 — move-only type (deleted copy, defined move)
 - include/p2p/sha256.hpp:14 — encapsulation: private hash state behind update()/finish()
+- include/p2p/file_io.hpp:14 — RAII File class for regular files (move-only)
+- include/p2p/piece_transfer.hpp:64 — PieceServer class owns the shared-file index
+- include/p2p/peer.hpp:41 — composition: Peer has a PieceServer, a TcpService and an announce thread

@@ -22,6 +22,7 @@ void send_all(const Socket& s, const void* data, std::size_t len) {
         ssize_t n = ::send(s.fd(), p, len, platform::kSendFlags);
         if (n < 0) {
             if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) throw std::runtime_error("send: timed out");
             throw std::runtime_error(std::string("send: ") + std::strerror(errno));
         }
         p += n;
@@ -38,6 +39,7 @@ bool recv_all(const Socket& s, void* data, std::size_t len) {
         ssize_t n = ::recv(s.fd(), p + got, len - got, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) throw std::runtime_error("recv: timed out");
             throw std::runtime_error(std::string("recv: ") + std::strerror(errno));
         }
         if (n == 0) {  // peer closed the connection (TCP FIN)

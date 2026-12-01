@@ -45,4 +45,11 @@ Socket tcp_connect(const std::string& host, std::uint16_t port);
 // Return the local port a socket is bound to (after tcp_listen with port 0).
 std::uint16_t local_port(const Socket& s);
 
+// IP address of the other end of a connected socket, e.g. "127.0.0.1".
+std::string remote_ip(const Socket& s);
+
+// [CN] Give up on send()/recv() after `seconds` of no progress, so a peer
+// that stops responding can't block us forever. 0 = wait forever.
+void set_timeouts(const Socket& s, int seconds);
+
 }  // namespace p2p

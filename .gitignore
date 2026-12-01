@@ -1,31 +1,15 @@
-# C++ build artifacts
-core-cpp/bin/
-core-cpp/obj/
+# Build output
 build/
-*.o
-*.a
-*.dSYM/
 
-# Runtime peer storage & data
-peer-data/
-**/peer-data/
+# Files downloaded by file_client
 downloads/
-*.bin
-**/*.bin
 
-# SQLite database files
-*.db
-*.db-journal
-**/*.db
-**/*.db-journal
+# Local assistant notes (kept on disk, not uploaded)
+CLAUDE.md
 
-# Logs
-*.log
-
-# OS & Editor files
+# Editor / OS files
+.vscode/
+.idea/
+*.sw?
 .DS_Store
 Thumbs.db
-.idea/
-.vscode/
-*.sw?
-*.iml

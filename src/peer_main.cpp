@@ -13,7 +13,8 @@
 //   --iface picks the network interface (e.g. eth0, en0, or an IP address)
 //   on machines with several.
 //
-// Commands: share <file> | list | get <file_id or name> | peers | connect <ip:port> | help | quit
+// Commands: share <file> | list | get <file_id or name> | catalog | fetch <name or id> | peers |
+//           connect <ip:port> | help | quit
 
 #include <unistd.h>
 
@@ -99,6 +100,9 @@ void print_help() {
         "  share <file>             make a .meta for <file> and start seeding it\n"
         "  list                     files available on the network\n"
         "  get <file_id or name>    download a file (then seed it)\n"
+        "  catalog                  every file on the network, from the gossiped catalog\n"
+        "                           (includes peers you never talked to; no network round)\n"
+        "  fetch <name or file_id>  download a file found in the catalog (then seed it)\n"
         "  peers                    known peers, and how each was found\n"
         "  connect <ip:port>        ask that peer for its peer list (when multicast/broadcast are blocked)\n"
         "  help                     this message\n"
@@ -118,6 +122,43 @@ void cmd_list(p2p::Peer& peer) {
         s << "\n" << std::setw(18) << p2p::Sha256::to_hex(f.info.file_id).substr(0, 16)
           << std::setw(24) << f.info.name << std::setw(12) << human_size(f.info.size)
           << std::setw(8) << f.info.piece_count << f.seeders << (have ? "  (you have it)" : "");
+    }
+    out(s.str());
+}
+
+void print_get_result(const p2p::GetResult& r) {
+    const auto& st = r.stats;
+    std::ostringstream s;
+    s << "Saved to " << r.path.string() << ": " << st.pieces_downloaded << " pieces in "
+      << std::fixed << std::setprecision(2) << st.seconds << " s ("
+      << human_size(st.seconds > 0 ? static_cast<std::uint64_t>(st.bytes_downloaded / st.seconds) : 0)
+      << "/s)";
+    if (st.pieces_resumed) s << ", " << st.pieces_resumed << " resumed from disk";
+    if (st.bad_pieces) s << ", " << st.bad_pieces << " bad piece(s) rejected";
+    s << "\n  pieces per peer:";
+    for (const auto& kv : st.pieces_per_peer) s << "  " << kv.first << " = " << kv.second;
+    s << "\nNow seeding it.";
+    out(s.str());
+}
+
+// [E3] The gossiped catalog: answered from memory, no network round trip.
+void cmd_catalog(p2p::Peer& peer) {
+    const auto files = peer.catalog();
+    if (files.empty()) { out("The catalog is empty (no files on the network yet, or gossip has not reached us)."); return; }
+    std::ostringstream s;
+    s << "Catalog: " << files.size() << " file(s) on the network\n";
+    s << std::left << std::setw(18) << "FILE ID" << std::setw(24) << "NAME" << std::setw(12) << "SIZE"
+      << std::setw(8) << "PIECES" << "HOLDERS (peer id @ address, age)";
+    for (const auto& f : files) {
+        s << "\n" << std::setw(18) << p2p::Sha256::to_hex(f.info.file_id).substr(0, 16) << std::setw(24) << f.info.name
+          << std::setw(12) << human_size(f.info.size) << std::setw(8) << f.info.piece_count;
+        bool first = true;
+        for (const auto& h : f.holders) {
+            s << (first ? "" : ", ");
+            first = false;
+            if (h.self) s << "you";
+            else s << h.addr.peer_id << " @ " << h.addr.ip << ":" << h.addr.port << " (" << h.age_ms / 1000 << "s)";
+        }
     }
     out(s.str());
 }
@@ -214,20 +255,10 @@ int main(int argc, char** argv) {
                         std::to_string(f.piece_count) + " pieces), ID " + p2p::Sha256::to_hex(f.file_id));
                 } else if (cmd == "list") cmd_list(peer);
                 else if (cmd == "get" && !arg.empty()) {
-                    const p2p::GetResult r = peer.get(arg);
-                    const auto& st = r.stats;
-                    std::ostringstream s;
-                    s << "Saved to " << r.path.string() << ": " << st.pieces_downloaded << " pieces in "
-                      << std::fixed << std::setprecision(2) << st.seconds << " s ("
-                      << human_size(st.seconds > 0 ? static_cast<std::uint64_t>(st.bytes_downloaded / st.seconds) : 0)
-                      << "/s)";
-                    if (st.pieces_resumed) s << ", " << st.pieces_resumed << " resumed from disk";
-                    if (st.bad_pieces) s << ", " << st.bad_pieces << " bad piece(s) rejected";
-                    s << "\n  pieces per peer:";
-                    for (const auto& kv : st.pieces_per_peer) s << "  " << kv.first << " = " << kv.second;
-                    s << "\nNow seeding it.";
-                    out(s.str());
-                } else if (cmd == "peers") cmd_peers(peer);
+                    print_get_result(peer.get(arg));
+                } else if (cmd == "catalog") cmd_catalog(peer);
+                else if (cmd == "fetch" && !arg.empty()) print_get_result(peer.fetch(arg));
+                else if (cmd == "peers") cmd_peers(peer);
                 else if (cmd == "connect" && !arg.empty()) {
                     const p2p::ConnectResult r = peer.connect(arg);
                     out("Connected to peer " + r.peer_id + ": learned " + std::to_string(r.learned) +

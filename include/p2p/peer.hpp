@@ -4,6 +4,8 @@
 //   - peer discovery runs in the background: UDP multicast + broadcast by
 //     default, plus "connect ip:port" to a known peer when both are
 //     blocked (no server needed), or the optional tracker (--tracker HOST:PORT),
+//   - the file catalog is gossiped in the background (discovery mode only),
+//     so every peer knows every file on the network (see catalog.hpp),
 //   - the caller's thread runs commands (share / list / get / peers).
 
 #include <atomic>
@@ -20,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "p2p/catalog.hpp"
 #include "p2p/common.hpp"
 #include "p2p/discovery.hpp"
 #include "p2p/metainfo.hpp"
@@ -37,6 +40,7 @@ struct PeerConfig {
     // Set = legacy tracker mode. Empty (default) = multicast discovery.
     std::optional<TrackerAddress> tracker;
     DiscoveryConfig discovery;                    // used in multicast mode
+    CatalogConfig catalog;                        // file catalog gossip (multicast mode)
     std::vector<std::string> connect;             // "ip:port" of peers to ask for their peer list at start
     std::chrono::milliseconds announce_interval = kAnnounceInterval;  // tracker mode
     std::size_t max_parallel_peers = 4;
@@ -57,7 +61,8 @@ struct NetworkFile {
 };
 
 // [OOP] Composition: a Peer *has* a PieceServer (what we share), a
-// TcpService (who we serve) and a discovery mechanism (how we find others),
+// TcpService (who we serve), a discovery mechanism (how we find others) and
+// a CatalogService (what the whole network shares),
 // and exposes one simple interface for the command prompt. Which discovery
 // mechanism is used is hidden from the commands.
 class Peer {
@@ -90,6 +95,14 @@ public:
     // max_parallel_peers holders at once, then start seeding it.
     GetResult get(const std::string& query);
 
+    // Every file on the network according to the gossiped catalog: no
+    // network round trip, includes files on peers we never talked to.
+    // Throws in tracker mode.
+    std::vector<CatalogFile> catalog() const;
+    // Like get(), but finds the file and its holders in the catalog instead
+    // of asking every peer, so it can download from peers we never talked to.
+    GetResult fetch(const std::string& query);
+
     // Discovery mode: ask the peer at "ip:port" for its peer table and add
     // everyone (see Discovery::connect). Throws in tracker mode or on errors.
     ConnectResult connect(const std::string& address);
@@ -113,6 +126,8 @@ private:
     TcpService service_;
     std::unique_ptr<Discovery> discovery_;  // multicast mode only
     std::atomic<bool> discovery_ready_{false};  // server threads may use discovery_
+    std::unique_ptr<CatalogService> catalog_;   // multicast mode only
+    std::atomic<bool> catalog_ready_{false};    // server/discovery threads may use catalog_
     bool started_ = false;
 
     // tracker mode

@@ -36,6 +36,7 @@ add_library(p2p_core
   src/peer.cpp
   src/types.cpp
   src/discovery.cpp
+  src/catalog.cpp
 )
 target_link_libraries(p2p_core PUBLIC Threads::Threads)
 target_include_directories(p2p_core PUBLIC ${CMAKE_SOURCE_DIR}/include)
@@ -111,3 +112,7 @@ add_test(NAME discovery COMMAND test_discovery)
 add_executable(test_network tests/test_network.cpp)
 target_link_libraries(test_network PRIVATE p2p_core Threads::Threads)
 add_test(NAME network COMMAND test_network)
+
+add_executable(test_catalog tests/test_catalog.cpp)
+target_link_libraries(test_catalog PRIVATE p2p_core Threads::Threads)
+add_test(NAME catalog COMMAND test_catalog)

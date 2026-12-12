@@ -11,7 +11,7 @@ There are three protocols:
 | Protocol | Transport | Purpose | Default? |
 |---|---|---|---|
 | Discovery | UDP multicast 239.255.42.99:9099 **and** subnet broadcast (e.g. 192.168.1.255:9099) | find peers on the LAN | **yes** |
-| Peer | TCP, each peer's own port | file lists, .meta, pieces, peer lists (PEERS_REQ, HELLO) | yes |
+| Peer | TCP, each peer's own port | file lists, .meta, pieces, peer lists (PEERS_REQ, HELLO), catalog gossip (CATALOG_DIGEST, CATALOG_UPDATE) | yes |
 | Tracker | TCP 6969 | central directory of peers and files | only with `--tracker` |
 
 ## Discovery protocol
@@ -132,8 +132,11 @@ Served by every peer on its own port (`--port`, default 6881).
 | LIST_FILES | `[3]`                                     | `[0][count:u32]` + count × FileInfo |
 | PEERS_REQ  | `[4][peer_id:str][tcp_port:u16]`          | `[0][count:u32]` + count × `[peer_id:str][ip:str][tcp_port:u16][age_ms:u32]`, first entry = the responder (age 0) |
 | HELLO      | `[5][peer_id:str][tcp_port:u16]`          | `[0]` |
+| CATALOG_DIGEST | `[6][peer_id:str][tcp_port:u16][count:u32]` + count × DigestItem | `[0][count:u32]` + count × Record + `[wants:u32]` + wants × Key |
+| CATALOG_UPDATE | `[7][peer_id:str][tcp_port:u16][count:u32]` + count × Record | `[0]` |
 
-PEERS_REQ and HELLO are answered by `Discovery::handle_tcp`; the rest by
+PEERS_REQ and HELLO are answered by `Discovery::handle_tcp`, the catalog
+messages by `CatalogService::handle_tcp` (see below), the rest by
 `PieceServer`. A PEERS reply is checked strictly (valid ids and IPv4
 addresses, port ≠ 0, at most 4096 entries, no extra bytes) or rejected whole.
 
@@ -166,6 +169,82 @@ queue of missing pieces (a mutex-protected `std::deque`):
 Faster peers return for more work sooner, so they naturally deliver more
 pieces. The download completes as long as one good peer remains; otherwise
 the progress is kept and the next `get` resumes.
+
+## File catalog gossip (Step 9, engine E3)
+
+`list` asks every peer it knows, every time. The **catalog** instead keeps,
+on every peer, a copy of "who has which file" for the **whole network**,
+kept up to date by gossip in the background (`src/catalog.cpp`). It also
+holds files on peers this peer never talked to.
+
+One catalog **entry** = one (file, holder) pair:
+
+| Field | Meaning |
+|---|---|
+| file_id, name, size, piece_count | the file (same as FileInfo) |
+| holder_id, ip, port | the peer that has it |
+| version | set only by the holder: starts at its clock in ms, +1 per new file. **Higher version wins.** |
+| age_ms | how long ago the holder itself last vouched for the entry |
+
+Wire types (big-endian, `str` = u16 length + bytes):
+```
+DigestItem = [file_id:32][holder_id:str][version:u64][age_ms:u32]
+Key        = [file_id:32][holder_id:str]
+Record     = [file_id:32][name:str][size:u64][piece_count:u32]
+             [holder_id:str][ip:str][port:u16][version:u64][age_ms:u32]
+```
+
+**Every 2 s** each peer picks **3 random** known peers and, with each, does
+one push-pull exchange on one TCP connection:
+
+1. us → them: **CATALOG_DIGEST**, a summary of every entry we have
+   (our own files with age 0).
+2. them → us: full **Records** we lack or have at an older version, and the
+   **Keys** they want from us (they lack them, or ours are newer). Entries
+   both have at the same version only get their age refreshed: no full
+   record is sent.
+3. us → them: **CATALOG_UPDATE** with the records they asked for; reply `[0]`.
+
+Merge rules (`Catalog::merge`):
+- higher version replaces; equal version keeps the fresher age; older is ignored;
+- entries about ourselves are ignored (we know our own files);
+- entries about the **sender itself** take their IP from the TCP connection,
+  not from the message (same rule as discovery);
+- an entry whose age is ≥ the timeout (**30 s**) is dead news and ignored;
+- a holder the receiver knows as `127.x` is rewritten to the sender's own
+  address when the receiver is remote (as in PEERS replies).
+
+Removal, without any "delete" message:
+- **Peer left** (discovery logs BYE or "silent too long"): all its entries are
+  dropped at once and a **tombstone** `holder → time` is kept. Entries for it
+  that are not newer than the tombstone are refused, so a slightly stale
+  copy on another peer can't bring them back.
+- **Holder crashed somewhere far away:** only the holder can make its entries
+  young (age 0), so their age grows on every peer and they **expire** after
+  30 s everywhere. Same "ages, not alive flags" idea as PEERS_REQ.
+
+Limits, checked before anything is applied (a bad message is rejected
+whole with an error status): at most **4096** entries per message and per
+catalog, catalog frames at most **2 MiB**, valid peer ids, IPv4 addresses,
+port ≠ 0, version ≠ 0, safe file names (≤ 255 bytes, no `/`, no `..`),
+`piece_count ≤ size` and zero only for empty files, no truncation, no extra
+bytes. A catalog entry is only a hint: `fetch` still checks the `.meta`'s
+file ID, every piece hash and the whole-file hash.
+
+Commands:
+```
+catalog              every file in the catalog, with its holders and their ages (no network round)
+fetch <name or id>   download a file found in the catalog, from the holders it lists
+```
+
+Log lines:
+```
+[E3] catalog: learned <name> (<id>) on peer <holder> at <ip>:<port>, from peer <sender>
+[E3] catalog: dropped <name> (<id>) on peer <holder> at <ip>:<port> (peer left)
+[E3] catalog: dropped <name> (<id>) on peer <holder> at <ip>:<port> (no fresh news)
+```
+
+The catalog runs only without `--tracker`.
 
 ## Tracker protocol (optional, legacy)
 
@@ -205,6 +284,7 @@ connection came from.
 ./build/peer --port 7003 --dir peerC --no-multicast --no-broadcast --connect 127.0.0.1:7002   # still finds A
 scripts/demo_local.sh                           # 3 peers, automatic
 scripts/demo_local.sh -i                        # same, you drive peer C
+scripts/demo_catalog.sh                         # Step 9: 5 peers in a chain, catalog gossip, fetch
 
 # BEFORE: with a tracker
 ./build/tracker

@@ -92,6 +92,29 @@ void Peer::start() {
         announcer_ = std::thread([this] { announce_loop(); });
         return;
     }
+    // [E3] The catalog exists before discovery starts, so discovery's
+    // "peer left" events can always reach it.
+    catalog_ = std::make_unique<CatalogService>(
+        cfg_.catalog, peer_id_, port(),
+        [this] {  // gossip partners: everyone discovery knows
+            std::vector<PeerAddress> out;
+            if (discovery_ready_)
+                for (const DiscoveredPeer& d : discovery_->peers()) out.push_back({d.peer_id, d.ip, d.tcp_port});
+            return out;
+        },
+        [this] { return local_files(); },
+        [this](const CatalogEvent& e) {
+            const std::string file = e.info.name + " (" + Sha256::to_hex(e.info.file_id).substr(0, 16) + ")";
+            const std::string who = "peer " + e.holder.peer_id + " at " + e.holder.ip + ":" + std::to_string(e.holder.port);
+            switch (e.kind) {
+                case CatalogEvent::Kind::Learned: say("[E3] catalog: learned " + file + " on " + who + ", from peer " + e.via); break;
+                case CatalogEvent::Kind::Removed: say("[E3] catalog: dropped " + file + " on " + who + " (peer left)"); break;
+                case CatalogEvent::Kind::Expired: say("[E3] catalog: dropped " + file + " on " + who + " (no fresh news)"); break;
+            }
+        });
+    catalog_->refresh_local();
+    catalog_ready_ = true;
+
     discovery_ = std::make_unique<Discovery>(cfg_.discovery, peer_id_, port(), [this](const DiscoveryEvent& e) {
         const std::string who = e.peer.peer_id + " at " + e.peer.ip + ":" + std::to_string(e.peer.tcp_port);
         std::string how = std::string("via ") + to_string(e.peer.via);
@@ -101,6 +124,9 @@ void Peer::start() {
             case DiscoveryEvent::Kind::Left: say("[E2] peer " + who + " left (BYE)"); break;
             case DiscoveryEvent::Kind::TimedOut: say("[E2] peer " + who + " left (silent too long)"); break;
         }
+        // [DS] A peer that left takes its catalog entries with it, at once,
+        // and leaves a tombstone so older gossip can't bring them back.
+        if (e.kind != DiscoveryEvent::Kind::Discovered && catalog_ready_) catalog_->forget_holder(e.peer.peer_id);
     });
     try {
         discovery_->start();
@@ -110,6 +136,7 @@ void Peer::start() {
         throw;
     }
     discovery_ready_ = true;
+    catalog_->start();
 
     // --connect: ask these peers for their peer tables now. A failure is not
     // fatal: the address is remembered and retried while we know nobody.
@@ -141,6 +168,7 @@ void Peer::serve(const Socket& conn) {
     while (recv_message(conn, request)) {
         std::optional<std::string> reply;
         if (discovery_ready_) reply = discovery_->handle_tcp(request, from, local);
+        if (!reply && catalog_ready_) reply = catalog_->handle_tcp(request, from, local);
         send_message(conn, reply ? *reply : files_.handle_request(request));
     }
 }
@@ -172,6 +200,7 @@ void Peer::stop(bool send_goodbye) {
             }
         }
     } else if (discovery_) {
+        if (catalog_) catalog_->stop();  // no gossip round can race the BYE
         discovery_->stop(send_goodbye);  // BYE (multicast + broadcast)
     }
     service_.stop();
@@ -220,6 +249,7 @@ FileInfo Peer::share(const fs::path& file) {
     save_metainfo(meta, cfg_.folder / (meta.name + ".meta"));
     files_.add_file(fs::absolute(file), std::move(meta));
     announce_now();  // multicast mode: nothing to do, others will ask us
+    if (catalog_ready_) catalog_->refresh_local();  // gets a new version; spreads next round
     return info;
 }
 
@@ -318,6 +348,32 @@ GetResult Peer::get(const std::string& query) {
     throw std::logic_error("resolved file vanished");
 }
 
+std::vector<CatalogFile> Peer::catalog() const {
+    if (!catalog_ready_) throw std::runtime_error("the catalog works only without --tracker");
+    return catalog_->files();
+}
+
+GetResult Peer::fetch(const std::string& query) {
+    if (!catalog_ready_) throw std::runtime_error("fetch works only without --tracker");
+    // Everything comes from our local copy of the catalog: no LIST_FILES
+    // round, and holders may be peers we never talked to.
+    const std::vector<CatalogFile> cat = catalog_->files();
+    std::vector<FileListing> listing;
+    for (const auto& f : cat) listing.push_back({f.info, static_cast<std::uint32_t>(f.holders.size())});
+    const FileInfo wanted = resolve_query(listing, query);
+    if (files_.find(wanted.file_id) != nullptr) throw std::runtime_error("you already have " + wanted.name);
+    for (const auto& f : cat) {
+        if (f.info.file_id != wanted.file_id) continue;
+        std::vector<PeerAddress> holders;
+        for (const CatalogHolder& h : f.holders)
+            if (!h.self) holders.push_back(h.addr);
+        // download_from() checks the .meta's file ID, every piece and the
+        // whole file, so a wrong catalog entry can't corrupt the download.
+        return download_from(wanted, holders);
+    }
+    throw std::logic_error("resolved file vanished");
+}
+
 GetResult Peer::download_from(const FileInfo& wanted, std::vector<PeerAddress> holders) {
     holders.erase(std::remove_if(holders.begin(), holders.end(),
                                  [this](const PeerAddress& p) { return p.peer_id == peer_id_; }),
@@ -366,6 +422,7 @@ GetResult Peer::download_from(const FileInfo& wanted, std::vector<PeerAddress> h
     const fs::path path = stats.saved_path;
     files_.add_file(path, std::move(meta));
     announce_now();
+    if (catalog_ready_) catalog_->refresh_local();  // we are a holder now too
     return GetResult{info, path, std::move(stats)};
 }
 

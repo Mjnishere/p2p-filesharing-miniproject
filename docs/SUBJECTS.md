@@ -36,10 +36,17 @@ Where each CS subject shows up in the code. Format: `file:line` — what it is.
 - src/discovery.cpp:410 — IGMP group join, IP_MULTICAST_IF/TTL 1/LOOP
 - src/discovery.cpp:429 — SO_BROADCAST: permission to send to a broadcast address
 - src/discovery.cpp:500 — multicast or broadcast? classify by the datagram's destination address
-- src/peer.cpp:130 — one TCP port, two protocols: route each frame by its first byte
-- src/peer.cpp:228 — LIST_FILES to every discovered peer in parallel, with a connect timeout
+- src/peer.cpp:157 — one TCP port, two protocols: route each frame by its first byte
+- src/peer.cpp:258 — LIST_FILES to every discovered peer in parallel, with a connect timeout
 - include/p2p/tracker.hpp:11 — tracker protocol (optional, legacy): ANNOUNCE / LIST / LOOKUP / PEERS / LEAVE
 - src/tracker.cpp:108 — LEAVE accepted only from the peer's own IP address
+- include/p2p/catalog.hpp:31 — catalog gossip wire format: CATALOG_DIGEST / CATALOG_UPDATE (Step 9)
+- include/p2p/catalog.hpp:65 — hard limits: 4096 entries, 2 MiB per catalog frame
+- src/catalog.cpp:39 — validate every field of every received catalog entry
+- src/catalog.cpp:83 — never pre-allocate from a count the network sent
+- src/catalog.cpp:483 — a bad catalog message is rejected whole, with an error status
+- src/catalog.cpp:462 — the sender's address comes from the TCP connection, not the message
+- include/p2p/catalog.hpp:250 — push-pull exchange: 3 frames on one TCP connection
 
 ## [OS] Operating Systems
 - include/p2p/common.hpp:12 — fixed-size file pieces (block-based file I/O)
@@ -58,12 +65,12 @@ Where each CS subject shows up in the code. Format: `file:line` — what it is.
 - src/download_state.cpp:51 — .part file sized to the final length up front
 - src/download_state.cpp:106 — concurrent pwrite() from several worker threads, no lock needed for the data
 - src/download_state.cpp:123 — .part renamed to the final name only when complete
-- include/p2p/piece_transfer.hpp:105 — mutex protects the shared-file index from concurrent threads
+- include/p2p/piece_transfer.hpp:115 — mutex protects the shared-file index from concurrent threads
 - src/tcp_service.cpp:25 — poll() with a timeout (portable; no Linux-only epoll) so stop() never hangs
 - src/tcp_service.cpp:45 — thread-per-connection server
 - include/p2p/tcp_service.hpp:47 — mutex + condition variable: stop() waits for all connection threads
 - src/peer.cpp:85 — server threads keep seeding while the main thread runs commands
-- src/peer.cpp:184 — condition_variable::wait_for: periodic announce that wakes instantly on stop
+- src/peer.cpp:213 — condition_variable::wait_for: periodic announce that wakes instantly on stop
 - include/p2p/tracker.hpp:87 — one mutex guards both tracker tables (multi-threaded server)
 - src/parallel_download.cpp:86 — idle workers sleep on a condition variable until work appears or the download ends
 - src/parallel_download.cpp:152 — shared work queue protected by a mutex (producer/consumer)
@@ -71,40 +78,69 @@ Where each CS subject shows up in the code. Format: `file:line` — what it is.
 - src/discovery.cpp:625 — sync thread: condition_variable::wait_for, wakes at once on stop()
 - src/platform.cpp:30 — ancillary (control) data from recvmsg(), walked with CMSG_* macros
 - include/p2p/discovery.hpp:150 — peer table written by the discovery threads, read by command threads (mutex)
+- include/p2p/catalog.hpp:212 — one mutex: gossip thread, server threads and commands share the catalog
+- src/catalog.cpp:509 — RAII socket in every gossip round: no fd leak even when a reply is malformed
+- src/catalog.cpp:541 — catalog gossip thread: condition_variable::wait_for, wakes at once on stop()
+- src/catalog.cpp:553 — one short-lived thread per gossip target, all joined before the next round
+- tests/test_catalog.cpp:305 — counting open file descriptors (/dev/fd) to prove there is no leak
 
 ## [DAA] Design & Analysis of Algorithms
 - src/sha256.cpp:37 — SHA-256 compression function: O(n) time, O(1) memory hashing
 - src/metainfo.cpp:90 — overflow-safe ceiling division for the piece count
 - src/metainfo.cpp:117 — single pass computes every piece hash and the whole-file hash
 - src/piece_transfer.cpp:222 — verify each piece before writing; a bad piece costs one re-download
-- src/peer.cpp:327 — random shuffle of seeders spreads load across downloaders
+- src/peer.cpp:383 — random shuffle of seeders spreads load across downloaders
 - src/tracker.cpp:48 — lazy expiry: sweep stale peers at the start of each operation
 - src/parallel_download.cpp:92 — scheduling: "free worker takes next piece" (self-balancing: fast peers do more)
 - src/discovery.cpp:517 — greet newcomers immediately: discovery in one round trip instead of up to 3 s
 - src/discovery.cpp:648 — gossip: re-ask one random peer per round; news spreads with no coordination
+- include/p2p/catalog.hpp:213 — hash map keyed by (file_id + holder): O(1) lookup per entry
+- src/catalog.cpp:237 — digest comparison in O(n + m) by indexing one side in a hash map
+- src/catalog.cpp:365 — group (file, holder) rows by file with a hash map
+- src/catalog.cpp:547 — randomised gossip with fanout 3: news reaches N peers in O(log N) rounds
 
 ## [DS] Data Structures
 - include/p2p/sha256.hpp:38 — fixed 64-byte block buffer for streaming input
 - include/p2p/bitfield.hpp:10 — bitfield: packed bit array, one bit per piece
 - include/p2p/metainfo.hpp:39 — metainfo record with a vector of piece hashes (O(1) lookup by index)
-- include/p2p/piece_transfer.hpp:103 — hash map from file ID to shared file (O(1) average lookup)
+- include/p2p/piece_transfer.hpp:113 — hash map from file ID to shared file (O(1) average lookup)
 - include/p2p/tracker.hpp:84 — two hash maps (peer → files, file → set of peers) for O(1) lookups both ways
 - src/parallel_download.cpp:152 — piece queue: std::deque of missing piece indices
 - src/parallel_download.cpp:130 — failed piece pushed back to the FRONT of the deque (retried first)
 - include/p2p/discovery.hpp:150 — discovery peer table: hash map peer_id → (ip, port, last seen, found via)
 - src/discovery.cpp:187 — duplicate HELLOs (multicast + broadcast copies) merge by key: one peer
 - include/p2p/discovery.hpp:154 — tombstones: hash map of recently removed peers, blocks stale gossip
-- src/peer.cpp:247 — merge LIST_FILES answers: hash map file_id → (info, holders)
+- src/peer.cpp:277 — merge LIST_FILES answers: hash map file_id → (info, holders)
 
 ## [DBMS] Database Management Systems
 - src/download_state.cpp:97 — write data first, then an atomic "commit record" (the bitfield)
 - src/download_state.cpp:53 — crash recovery: re-verify every piece the saved state claims
+- include/p2p/catalog.hpp:149 — the catalog as a replicated table: key (file_id, holder), versioned rows
+- src/catalog.cpp:255 — same row, fresher news: update only the age column
+- src/catalog.cpp:317 — last-writer-wins: a newer version replaces the row
 
 ## [OOP] Object-Oriented Programming
 - include/p2p/socket.hpp:9 — RAII: destructor closes the socket automatically
 - include/p2p/socket.hpp:21 — move-only type (deleted copy, defined move)
 - include/p2p/sha256.hpp:14 — encapsulation: private hash state behind update()/finish()
 - include/p2p/file_io.hpp:14 — RAII File class for regular files (move-only)
-- include/p2p/piece_transfer.hpp:72 — PieceServer class owns the shared-file index
-- include/p2p/peer.hpp:59 — composition: Peer has a server and a discovery mechanism; commands don't care which
+- include/p2p/piece_transfer.hpp:82 — PieceServer class owns the shared-file index
+- include/p2p/peer.hpp:63 — composition: Peer has a server and a discovery mechanism; commands don't care which
 - include/p2p/download_state.hpp:20 — DownloadState: one class reused by both downloaders
+- include/p2p/catalog.hpp:226 — dependency injection: CatalogService gets three functions, not Discovery/PieceServer
+- include/p2p/peer.hpp:63 — composition: Peer now also has a CatalogService
+
+## [DS] Distributed Systems (Step 9 tags)
+
+> Note: in the sections above (Steps 1–8), `[DS]` was used for **Data
+> Structures**. From Step 9 on, `[DS]` means **Distributed Systems**, as
+> asked; data-structure points in Step 9 are tagged `[DAA]`.
+
+- include/p2p/catalog.hpp:21 — epidemic spread: a file on A reaches E through B and D
+- include/p2p/catalog.hpp:25 — ages, not "alive" flags: only the holder can refresh its entries
+- include/p2p/catalog.hpp:217 — tombstones: a peer that left can't be re-added by stale gossip
+- src/catalog.cpp:196 — versions set only by the holder (single writer per entry), seeded from its clock
+- src/catalog.cpp:305 — second-hand news keeps its age: dead holders can't be kept alive
+- src/catalog.cpp:344 — soft state: entries expire unless the holder keeps vouching for them
+- src/catalog.cpp:562 — failure tolerance: an unreachable gossip partner is just skipped
+- src/peer.cpp:127 — discovery's "peer left" event removes its catalog entries at once

@@ -13,3 +13,4 @@ CLAUDE.md
 *.sw?
 .DS_Store
 Thumbs.db
+.~lock.*#

@@ -40,6 +40,7 @@ enum class MessageType : std::uint8_t {
     Hello = 5,
     CatalogDigest = 6,
     CatalogUpdate = 7,
+    Bye = 8,  // discovery: "I am leaving" (replaces the old UDP BYE)
 };
 
 enum class PieceStatus : std::uint8_t {

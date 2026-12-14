@@ -1,9 +1,10 @@
 #pragma once
 // A peer is server and client at once:
 //   - a TcpService thread serves pieces, .meta files and file lists,
-//   - peer discovery runs in the background: UDP multicast + broadcast by
-//     default, plus "connect ip:port" to a known peer when both are
-//     blocked (no server needed), or the optional tracker (--tracker HOST:PORT),
+//   - peer discovery runs in the background, over TCP only: a sweep of the
+//     local subnets by default, plus "connect ip:port" to a known peer (other
+//     subnets, or the sweep switched off), or the optional tracker
+//     (--tracker HOST:PORT),
 //   - the file catalog is gossiped in the background (discovery mode only),
 //     so every peer knows every file on the network (see catalog.hpp),
 //   - the caller's thread runs commands (share / list / get / peers).
@@ -37,10 +38,10 @@ namespace p2p {
 struct PeerConfig {
     std::uint16_t port = kDefaultPort;           // TCP port; 0 = any free port
     std::filesystem::path folder = "peer-data";  // shared files + downloads
-    // Set = legacy tracker mode. Empty (default) = multicast discovery.
+    // Set = legacy tracker mode. Empty (default) = TCP discovery.
     std::optional<TrackerAddress> tracker;
-    DiscoveryConfig discovery;                    // used in multicast mode
-    CatalogConfig catalog;                        // file catalog gossip (multicast mode)
+    DiscoveryConfig discovery;                    // used in discovery mode
+    CatalogConfig catalog;                        // file catalog gossip (discovery mode)
     std::vector<std::string> connect;             // "ip:port" of peers to ask for their peer list at start
     std::chrono::milliseconds announce_interval = kAnnounceInterval;  // tracker mode
     std::size_t max_parallel_peers = 4;
@@ -85,10 +86,10 @@ public:
 
     // Create <name>.meta in our folder and start seeding `file`.
     FileInfo share(const std::filesystem::path& file);
-    // Every file on the network. Multicast mode: asks each discovered peer
+    // Every file on the network. Discovery mode: asks each discovered peer
     // with LIST_FILES and merges the answers. Tracker mode: asks the tracker.
     std::vector<FileListing> list();
-    // Known peers. Multicast mode: the discovery table (file_count is 0).
+    // Known peers. Discovery mode: the discovery table (file_count is 0).
     std::vector<PeerListing> peers() const;
     // Find `query` (file ID, unique ID prefix of 6+ hex chars, or exact
     // name), fetch its .meta from one holder, download the pieces from up to
@@ -106,11 +107,11 @@ public:
     // Discovery mode: ask the peer at "ip:port" for its peer table and add
     // everyone (see Discovery::connect). Throws in tracker mode or on errors.
     ConnectResult connect(const std::string& address);
-    // UDP broadcast addresses in use (empty in tracker mode).
-    std::vector<std::string> broadcast_targets() const;
+    // Hosts the TCP sweep probes (empty in tracker mode or with the sweep off).
+    std::vector<std::string> sweep_targets() const;
 
     // Tracker mode: tell the tracker what we share now. Returns false if it
-    // is unreachable. Multicast mode: nothing to do, returns true.
+    // is unreachable. Discovery mode: nothing to do, returns true.
     bool announce_now();
 
 private:
@@ -124,9 +125,9 @@ private:
     std::string peer_id_;
     PieceServer files_;
     TcpService service_;
-    std::unique_ptr<Discovery> discovery_;  // multicast mode only
+    std::unique_ptr<Discovery> discovery_;  // discovery mode only
     std::atomic<bool> discovery_ready_{false};  // server threads may use discovery_
-    std::unique_ptr<CatalogService> catalog_;   // multicast mode only
+    std::unique_ptr<CatalogService> catalog_;   // discovery mode only
     std::atomic<bool> catalog_ready_{false};    // server/discovery threads may use catalog_
     bool started_ = false;
 

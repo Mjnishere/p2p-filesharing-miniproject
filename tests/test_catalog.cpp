@@ -313,10 +313,9 @@ static std::unique_ptr<Peer> make_peer(const std::string& name, LogCapture& log,
     PeerConfig cfg;
     cfg.port = 0;
     cfg.folder = g_root / name;
-    // No multicast, no broadcast: peers only know who they connect to and
-    // what PEERS_REQ gossip tells them. Fast timings so the test takes seconds.
-    cfg.discovery.multicast = false;
-    cfg.discovery.broadcast = false;
+    // No sweep: peers only know who they connect to and what PEERS_REQ
+    // gossip tells them. Fast timings so the test takes seconds.
+    cfg.discovery.sweep = false;
     cfg.discovery.hello_interval = 200ms;
     cfg.discovery.peer_timeout = 1500ms;
     cfg.discovery.sync_interval = 500ms;

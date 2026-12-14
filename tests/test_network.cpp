@@ -59,20 +59,27 @@ static std::unique_ptr<Peer> make_peer(const std::string& name, const TrackerAdd
     return p;
 }
 
-// Multicast mode: no tracker anywhere. Fast timings so tests take seconds.
+// Discovery mode: no tracker anywhere. Fast timings so tests take seconds.
+// Swept peers listen on a port range private to this test run, and the sweep
+// only probes 127.0.0.1 (a test must not scan the real LAN).
+static std::uint16_t sweep_base() { return static_cast<std::uint16_t>(40000 + ::getpid() % 20000); }
+static constexpr int kSweepPorts = 4;
+
 static DiscoveryConfig fast_discovery() {
     DiscoveryConfig d;
-    d.port = static_cast<std::uint16_t>(40000 + ::getpid() % 20000);  // private to this test run
+    d.scan_port_first = sweep_base();
+    d.scan_port_last = static_cast<std::uint16_t>(sweep_base() + kSweepPorts - 1);
+    d.sweep_hosts = {"127.0.0.1"};
     d.hello_interval = 200ms;
     d.peer_timeout = 1500ms;
     return d;
 }
 
-static std::unique_ptr<Peer> make_mcast_peer(const std::string& name) {
+static std::unique_ptr<Peer> make_sweep_peer(const std::string& name, int slot) {
     PeerConfig cfg;
-    cfg.port = 0;
+    cfg.port = static_cast<std::uint16_t>(sweep_base() + slot);  // inside the swept range
     cfg.folder = g_root / name;
-    cfg.discovery = fast_discovery();  // cfg.tracker left empty = multicast mode
+    cfg.discovery = fast_discovery();  // cfg.tracker left empty = discovery mode
     auto p = std::make_unique<Peer>(cfg);
     p->start();
     return p;
@@ -224,16 +231,16 @@ static void test_tracker_down() {
     CHECK_THROWS(std::runtime_error, p.list());
 }
 
-static void test_multicast_without_tracker() {
-    // No tracker is running at all: peers find each other by multicast,
+static void test_sweep_without_tracker() {
+    // No tracker is running at all: peers find each other by the TCP sweep,
     // list/get ask the peers directly (LIST_FILES), downloads are parallel.
-    auto A = make_mcast_peer("MA");
-    auto B = make_mcast_peer("MB");
-    auto C = make_mcast_peer("MC");
+    auto A = make_sweep_peer("MA", 0);
+    auto B = make_sweep_peer("MB", 1);
+    auto C = make_sweep_peer("MC", 2);
     CHECK(!A->uses_tracker());
     CHECK(wait_until([&] { return A->peers().size() == 2 && B->peers().size() == 2 && C->peers().size() == 2; }, 3s));
     for (const auto& p : B->peers()) {
-        CHECK(!p.addr.ip.empty());  // taken from the UDP packet's source address
+        CHECK(!p.addr.ip.empty());  // taken from the TCP connection
         CHECK(p.seconds_since_seen <= 1);
         CHECK(p.addr.peer_id != B->peer_id());
     }
@@ -270,7 +277,7 @@ static void test_multicast_without_tracker() {
     CHECK(seeders_of(*A, "mvideo.bin") == 3);
     CHECK_THROWS(std::runtime_error, C->get("not-there.bin"));
 
-    // BYE: A quits cleanly, the others drop it right away (timeout is 1.5 s).
+    // BYE (TCP): A quits cleanly, the others drop it right away (timeout is 1.5 s).
     const auto t = std::chrono::steady_clock::now();
     A->stop();
     CHECK(wait_until([&] { return B->peers().size() == 1 && C->peers().size() == 1; }, 3s));
@@ -299,8 +306,7 @@ static std::unique_ptr<Peer> make_connect_peer(const std::string& name, LogCaptu
     cfg.port = 0;
     cfg.folder = g_root / name;
     cfg.discovery = fast_discovery();
-    cfg.discovery.multicast = false;  // simulate a network that blocks both
-    cfg.discovery.broadcast = false;
+    cfg.discovery.sweep = false;  // simulate peers the sweep cannot reach
     cfg.discovery.sync_interval = 500ms;
     cfg.connect = connect;
     cfg.log = [&log](const std::string& m) {
@@ -312,14 +318,14 @@ static std::unique_ptr<Peer> make_connect_peer(const std::string& name, LogCaptu
     return p;
 }
 
-static void test_connect_without_multicast() {
-    // Multicast AND broadcast off. B connects to A; C connects ONLY to B,
+static void test_connect_without_sweep() {
+    // Sweep off. B connects to A; C connects ONLY to B,
     // and still learns A from B's peer list; A learns C from C's HELLO.
     LogCapture la, lb, lc;
     auto A = make_connect_peer("KA", la, {});
     auto B = make_connect_peer("KB", lb, {"127.0.0.1:" + std::to_string(A->port())});
     auto C = make_connect_peer("KC", lc, {"127.0.0.1:" + std::to_string(B->port())});
-    CHECK(A->broadcast_targets().empty());
+    CHECK(A->sweep_targets().empty());
     CHECK(wait_until([&] { return A->peers().size() == 2 && B->peers().size() == 2 && C->peers().size() == 2; }, 3s));
     for (const auto& p : C->peers()) CHECK(p.found_via == "connect");
     CHECK(lc.has("[E2] discovered peer " + A->peer_id() + " at 127.0.0.1:" + std::to_string(A->port()) +
@@ -359,7 +365,7 @@ static void test_connect_without_multicast() {
     }
     D->stop();
 
-    // A crashes. No BYE can reach anyone (UDP is off); B and C drop it after
+    // A crashes. No BYE is sent; B and C drop it after
     // the timeout, and gossip between B and C must not bring it back.
     A->stop(/*send_goodbye=*/false);
     CHECK(wait_until([&] { return B->peers().size() == 1 && C->peers().size() == 1; }, 5s));
@@ -399,8 +405,8 @@ int main() {
     g_root = fs::temp_directory_path() / ("p2p_net_test_" + std::to_string(::getpid()));
     fs::remove_all(g_root);
     test_resolve_query();
-    test_multicast_without_tracker();
-    test_connect_without_multicast();
+    test_sweep_without_tracker();
+    test_connect_without_sweep();
     test_bad_interface();
     test_three_peers();
     test_leave_on_quit();

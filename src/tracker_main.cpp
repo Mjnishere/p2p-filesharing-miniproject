@@ -1,5 +1,5 @@
 // tracker: the (temporary) central directory of who shares what.
-// A later step replaces it with multicast discovery.
+// A later step replaces it with TCP peer discovery.
 //
 // Usage: tracker [port] [peer_timeout_seconds]     (defaults: 6969, 90)
 

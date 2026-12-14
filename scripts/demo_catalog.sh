@@ -2,8 +2,8 @@
 # demo_catalog.sh: Step 9, the gossiped file catalog, with 5 peers on this
 # machine.
 #
-# The peers are started in a CHAIN, with multicast and broadcast switched
-# off, so each one is only told about the previous one:
+# The peers are started in a CHAIN, with the TCP sweep switched off, so
+# each one is only told about the previous one:
 #
 #     A <- B <- C <- D <- E        (E is given only D's address)
 #
@@ -96,7 +96,7 @@ for n in $NAMES; do
     CONNECT=""
     [ -n "$PREV" ] && CONNECT="--connect 127.0.0.1:$(port_of "$PREV")"
     # shellcheck disable=SC2086
-    "$BIN/peer" --port "$(port_of "$n")" --dir "$DEMO/peer$n" --no-multicast --no-broadcast $CONNECT \
+    "$BIN/peer" --port "$(port_of "$n")" --dir "$DEMO/peer$n" --no-sweep $CONNECT \
         < "$DEMO/peer$n.in" > "$DEMO/peer$n.log" 2>&1 &
     eval "PID_$n=$!"
     PIDS="$PIDS $!"

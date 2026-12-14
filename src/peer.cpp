@@ -154,7 +154,7 @@ void Peer::start() {
 }
 
 void Peer::serve(const Socket& conn) {
-    // [CN] One TCP port, two kinds of message: discovery (PEERS_REQ, HELLO)
+    // [CN] One TCP port, two kinds of message: discovery (PEERS_REQ, HELLO, BYE)
     // goes to Discovery, everything else (pieces, .meta, file lists) to
     // the PieceServer. The first byte of each frame says which.
     std::string request;
@@ -179,8 +179,8 @@ ConnectResult Peer::connect(const std::string& address) {
     return discovery_->connect(hp.first, hp.second);
 }
 
-std::vector<std::string> Peer::broadcast_targets() const {
-    return discovery_ready_ ? discovery_->broadcast_targets() : std::vector<std::string>{};
+std::vector<std::string> Peer::sweep_targets() const {
+    return discovery_ready_ ? discovery_->sweep_targets() : std::vector<std::string>{};
 }
 
 void Peer::stop(bool send_goodbye) {
@@ -201,7 +201,7 @@ void Peer::stop(bool send_goodbye) {
         }
     } else if (discovery_) {
         if (catalog_) catalog_->stop();  // no gossip round can race the BYE
-        discovery_->stop(send_goodbye);  // BYE (multicast + broadcast)
+        discovery_->stop(send_goodbye);  // TCP BYE to every known peer
     }
     service_.stop();
     started_ = false;
@@ -248,7 +248,7 @@ FileInfo Peer::share(const fs::path& file) {
     }
     save_metainfo(meta, cfg_.folder / (meta.name + ".meta"));
     files_.add_file(fs::absolute(file), std::move(meta));
-    announce_now();  // multicast mode: nothing to do, others will ask us
+    announce_now();  // discovery mode: nothing to do, others will ask us
     if (catalog_ready_) catalog_->refresh_local();  // gets a new version; spreads next round
     return info;
 }
@@ -337,7 +337,7 @@ GetResult Peer::get(const std::string& query) {
         if (files_.find(wanted.file_id) != nullptr) throw std::runtime_error("you already have " + wanted.name);
         return download_from(wanted, tracker_lookup(*cfg_.tracker, wanted.file_id));
     }
-    // Multicast mode: no tracker. Ask the peers themselves who has what.
+    // Discovery mode: no tracker. Ask the peers themselves who has what.
     const std::vector<NetworkFile> net = gather_network_files();
     std::vector<FileListing> listing;
     for (const auto& n : net) listing.push_back({n.info, static_cast<std::uint32_t>(n.holders.size())});

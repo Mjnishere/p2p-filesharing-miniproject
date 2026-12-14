@@ -10,7 +10,7 @@ Builds and runs on **Linux (g++)** and **macOS (clang)**.
 
 ```
 peer A ──┐                          ┌── piece 0,4,8… from A
-peer B ──┼── UDP multicast HELLO ──>│   piece 1,5,9… from B   ──> verified,
+peer B ──┼── TCP sweep + PEERS_REQ ─>│   piece 1,5,9… from B   ──> verified,
 peer D ──┘    (no server needed)    └── piece 2,6,…  from D        written in place
 ```
 
@@ -38,7 +38,7 @@ peer D ──┘    (no server needed)    └── piece 2,6,…  from D       
 
 | Area | What it does |
 |---|---|
-| **Discovery** | UDP multicast (`239.255.42.99:9099`) by default, the same packets sent to every subnet broadcast address as a fallback, and TCP `connect ip:port` + gossip when both are blocked. An optional central tracker is kept for comparison. |
+| **Discovery** | TCP only, no UDP. By default a **TCP sweep**: every host of the local subnet(s) and 127.0.0.1 is probed on the peer ports (6881-6890) with non-blocking connects, and whatever answers is asked for its peer list. `connect ip:port` + gossip reaches peers on other subnets. An optional central tracker is kept for comparison. |
 | **Pieces** | Files are cut into 256 KiB pieces. A `.meta` file (like a `.torrent`) lists the SHA-256 of every piece and of the whole file. |
 | **Integrity** | Every piece is hashed when it arrives; the whole file is hashed again before it gets its final name. Our own SHA-256 implementation. |
 | **Parallel download** | Up to 4 peers at once, one worker thread each, sharing one queue of missing pieces. Fast peers deliver more; a bad peer is swapped for a spare. |
@@ -61,7 +61,7 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 
 # Automatic demo: 3 peers on this machine share and download a file
-scripts/demo_local.sh            # multicast discovery (default)
+scripts/demo_local.sh            # TCP sweep discovery (default)
 scripts/demo_local.sh -i         # same, but you type the commands for peer C
 scripts/demo_local.sh --tracker  # the old way, with a central tracker
 ```
@@ -88,9 +88,8 @@ They find each other within milliseconds. In `peerA`, type
 | `--port N` | TCP port this peer serves on (`0` = any free port) | `6881` |
 | `--dir FOLDER` | folder for shared files, `.meta` files and downloads | `peer-data` |
 | `--iface NAME\|IP` | network interface for discovery on multi-homed machines | all |
-| `--discovery-port N` | UDP port for multicast/broadcast discovery | `9099` |
-| `--no-multicast` | turn the multicast channel off | on |
-| `--no-broadcast` | turn the broadcast channel off | on |
+| `--scan-ports FIRST-LAST` | peer ports the TCP sweep probes on every host (give each peer a port in this range) | `6881-6890` |
+| `--no-sweep` | turn the TCP sweep off (only `--connect` / gossip) | on |
 | `--connect ip:port` | ask that peer for its peer list at start (repeatable) | — |
 | `--tracker host:port` | legacy mode: use a central tracker instead of discovery | off |
 
@@ -101,9 +100,9 @@ They find each other within milliseconds. In `peerA`, type
 | `share <file>` | hashes the file, writes `<name>.meta`, starts seeding it |
 | `list` | asks every known peer for its files (in parallel) and merges the answers |
 | `get <file_id \| id prefix \| name>` | downloads the file from up to 4 holders, then seeds it |
-| `peers` | known peers, their age, and **how** each was found (multicast / broadcast / connect) |
-| `connect <ip:port>` | join through one known peer when UDP discovery is blocked |
-| `help` / `quit` | help / say goodbye (BYE) and exit |
+| `peers` | known peers, their age, and **how** each was found (sweep / connect) |
+| `connect <ip:port>` | join through one known peer (other subnet, or not found by the sweep) |
+| `help` / `quit` | help / say goodbye (TCP BYE to every known peer) and exit |
 
 ### Other programs
 
@@ -122,9 +121,9 @@ debugging:
 
 | Network | Use |
 |---|---|
-| Home / office LAN | nothing to do: multicast works |
-| Wi-Fi or switch that drops multicast | nothing to do: broadcast takes over (same subnet only) |
-| Client-isolated Wi-Fi, cloud VPC, different subnets | `--connect ip:port` to any one running peer |
+| Home / office LAN, peers on ports 6881-6890 | nothing to do: the TCP sweep finds them |
+| Peers on other ports | `--scan-ports FIRST-LAST` covering them (more probes), or `--connect` |
+| Client-isolated Wi-Fi, firewalls, different subnets | `--connect ip:port` to any one running peer |
 
 ---
 
@@ -140,7 +139,7 @@ flowchart LR
     subgraph PeerProcess["peer process"]
         CLI["Command prompt<br/>(main thread)"]
         P["Peer<br/>(facade)"]
-        D["Discovery<br/>UDP thread + gossip"]
+        D["Discovery<br/>sweep thread + gossip"]
         S["TcpService<br/>accept thread +<br/>1 thread / connection"]
         PS["PieceServer<br/>file_id → shared file"]
         DL["download_parallel<br/>≤ 4 worker threads"]
@@ -149,11 +148,11 @@ flowchart LR
         P --> D
         P --> S
         S -->|"type 1-3"| PS
-        S -->|"type 4-5"| D
+        S -->|"type 4, 5, 8"| D
         P --> DL --> DS
     end
     Net(("LAN"))
-    D <-->|"UDP HELLO/BYE<br/>multicast + broadcast"| Net
+    D <-->|"TCP sweep, PEERS_REQ,<br/>HELLO / BYE"| Net
     S <-->|"TCP frames"| Net
     DL -->|"PIECE requests"| Net
 ```
@@ -196,7 +195,7 @@ test, so tests exercise exactly the code the programs run.
 | Piece transfer | `piece_transfer.hpp/.cpp` | `PieceServer` (answers PIECE / GET_META / LIST_FILES) and the sequential client |
 | Parallel download | `parallel_download.hpp/.cpp` | worker per peer, shared piece queue, bad-peer replacement, progress events |
 | TcpService | `tcp_service.hpp/.cpp` | accept thread + one thread per connection, clean `stop()` |
-| Discovery | `discovery.hpp/.cpp` | UDP multicast/broadcast HELLO/BYE, peer table, TCP PEERS_REQ/HELLO gossip, tombstones |
+| Discovery | `discovery.hpp/.cpp` | TCP subnet sweep, peer table, TCP PEERS_REQ/HELLO/BYE gossip and keep-alive, tombstones |
 | Tracker | `tracker.hpp/.cpp` | optional central directory (ANNOUNCE / LIST / LOOKUP / PEERS / LEAVE) |
 | Peer | `peer.hpp/.cpp` | glues everything into one object with simple commands |
 | Platform | `platform.hpp/.cpp` | `SIGPIPE` handling and destination-address options per OS |
@@ -243,7 +242,7 @@ sequenceDiagram
 | **Fixed 256 KiB pieces** | each piece can be fetched, verified and retried independently, from any peer |
 | **Length-prefixed framing** | TCP has no message boundaries; a length prefix is the simplest correct fix |
 | **Text `.meta` format** | readable with `cat`, easy to debug, strictly validated on load |
-| **Multicast first, broadcast second, TCP gossip last** | zero configuration where possible, still works where UDP is blocked |
+| **TCP sweep instead of UDP broadcast/multicast** | one transport for everything; zero configuration on a LAN; `--connect` + gossip for the rest |
 | **Soft state with ages** | peers are kept only while they keep saying HELLO; gossip carries *how old* news is, so dead peers can't be kept alive by rumor |
 | **Thread per connection** | simple to reason about; connections are few on a LAN (see limitations) |
 | **Tracker kept as `--tracker`** | shows the "before" (central) vs "after" (decentralized) design side by side |
@@ -267,23 +266,18 @@ starts with a status byte (`0` = OK, otherwise an error code + text).
 | 2 | GET_META | `file_id:32` | `.meta` text |
 | 3 | LIST_FILES | — | list of `FileInfo` |
 | 4 | PEERS_REQ | `peer_id, tcp_port` | responder + its peer table, each with age in ms |
-| 5 | HELLO (TCP) | `peer_id, tcp_port` | — |
+| 5 | HELLO | `peer_id, tcp_port` | — |
+| 8 | BYE | `peer_id, tcp_port` | — (sender dropped at once) |
 
 `FileInfo = [file_id:32][name:str][size:u64][piece_count:u32]`
 
-**Discovery datagram** (UDP 9099, ≤ 74 bytes):
-
-```
-[magic "P2PD"][version=1][type: 1=HELLO, 2=BYE][peer_id:str][tcp_port:u16]
-```
-
-| Timer | Value |
+| Timer / limit | Value |
 |---|---|
-| HELLO interval | 3 s (plus immediately when a new peer appears) |
+| TCP sweep | at start, then every 30 s; 127.0.0.1 + local subnets (≤ /24 each, ≤ 1024 hosts) × ports 6881-6890 |
+| Sweep probe | ≤ 256 non-blocking connects at once, 300 ms each batch |
+| Keep-alive HELLO | to every known peer every 3 s |
 | Peer timeout | 10 s of silence |
 | Gossip re-sync | one random peer every 10 s |
-| TCP keep-alive HELLO | to peers not heard over UDP for 6 s |
-| Multicast TTL | 1 (never crosses a router) |
 
 **`.meta` file:**
 
@@ -306,7 +300,7 @@ piece 0 <64 hex: SHA-256 of piece 0>
 | main | 1 | reads commands, runs `share` / `list` / `get` |
 | TcpService accept | 1 | `accept()`s connections |
 | TcpService connection | 1 per open connection | serves requests on that connection, then exits |
-| Discovery | 1 (+ short gossip calls) | sends HELLOs, receives datagrams, expires peers, re-syncs |
+| Discovery | 2 (+ short-lived probe / HELLO threads) | sweep thread: probes the subnets; sync thread: keep-alive HELLOs, expires peers, re-syncs |
 | Download workers | ≤ 4 during a `get` | one per source peer |
 | `list` helpers | 1 per known peer, short-lived | LIST_FILES with a 2 s connect timeout |
 | Tracker announcer | 1, tracker mode only | announces every 30 s |
@@ -369,8 +363,8 @@ never crash, never accept wrong data, never get stuck*.
 | a peer sending corrupted or fake pieces | eavesdropping on the LAN (no encryption) |
 | a peer sending a malformed / oversized / truncated message | proving who a peer is (no authentication) |
 | a `.meta` that tries to write outside the folder | an attacker who can open thousands of connections |
-| a peer that goes silent mid-transfer | attackers on other networks (multicast TTL 1, LAN use) |
-| spoofed or garbage UDP discovery packets | a malicious peer advertising its own fake *file* under a popular name |
+| a peer that goes silent mid-transfer | attackers on other networks (the sweep only covers local subnets) |
+| spoofed or garbage discovery messages | a malicious peer advertising its own fake *file* under a popular name |
 | a peer trying to remove another peer (fake BYE / LEAVE) | |
 | a crash or power loss during a download | |
 
@@ -404,7 +398,6 @@ never crash, never accept wrong data, never get stuck*.
 |---|---|---|
 | TCP frame size | 16 MiB | a fake length making us allocate gigabytes |
 | Piece size in `.meta` | ≤ 8 MiB | a piece that cannot fit in a frame |
-| UDP datagram | ≤ 128 bytes read, exact format | oversized / padded packets |
 | Peer ID | 1–64 chars of `[A-Za-z0-9_-]` | log injection, odd characters |
 | PEERS reply | ≤ 4096 entries, valid IPv4, port ≠ 0, no trailing bytes, else rejected whole | memory blow-up, poisoned tables |
 | Tracker ANNOUNCE | ≤ 100 000 files | memory blow-up |
@@ -424,13 +417,15 @@ never crash, never accept wrong data, never get stuck*.
 - `EINTR` is retried.
 
 **5. Discovery hardening**
-- Every UDP packet is validated (magic, version, type, length, peer ID,
-  port); bad ones are counted and ignored.
-- The sender's IP is taken from the **IP header / TCP connection**, never
-  from the message body.
-- A BYE (UDP) or LEAVE (tracker) is accepted only from the IP the peer was
-  seen at, so one peer cannot evict another.
-- Multicast TTL = 1: discovery traffic never leaves the local network.
+- Every discovery message is validated (exact length, peer ID, port); bad
+  ones get a `BadRequest` reply, are counted and change nothing.
+- The sender's IP is taken from the **TCP connection**, never from the
+  message body.
+- A BYE or LEAVE (tracker) is accepted only from the IP the peer was seen
+  at, so one peer cannot evict another.
+- The sweep only probes local subnets (each narrowed to a /24, ≤ 1024 hosts)
+  and a small port range; a port that answers but is not a peer is ignored
+  after 1 s.
 - Gossip carries **ages**, and only direct contact refreshes a peer;
   **tombstones** stop stale lists from resurrecting a peer that just left.
 - A `127.x` address in a peer table is replaced by the responder's real
@@ -463,8 +458,6 @@ Honest list of what this design does **not** protect against:
 | Concern | Linux | macOS |
 |---|---|---|
 | `SIGPIPE` on a closed socket | `MSG_NOSIGNAL` flag on every send | `SO_NOSIGPIPE` socket option |
-| Datagram destination address | `IP_PKTINFO` | `IP_RECVDSTADDR` |
-| Several peers on UDP 9099 | `SO_REUSEADDR` + `SO_REUSEPORT` | same |
 | 64-bit file offsets | `_FILE_OFFSET_BITS=64` | default |
 
 All OS differences are isolated in `include/p2p/platform.hpp`. No
@@ -527,7 +520,7 @@ The code is tagged with the computer-science subjects it demonstrates;
 
 | Tag | Subject | Examples |
 |---|---|---|
-| `[CN]` | Computer Networks | TCP framing, byte order, non-blocking connect, UDP multicast/IGMP, broadcast, gossip, soft state |
+| `[CN]` | Computer Networks | TCP framing, byte order, non-blocking connect, parallel TCP subnet sweep, gossip, soft state |
 | `[OS]` | Operating Systems | file descriptors, `pread`/`pwrite`, sparse files, atomic `rename`, signals, threads, mutex + condition variable |
 | `[DAA]` | Algorithms | SHA-256, self-balancing piece scheduling, random load spreading, gossip |
 | `[DS]` | Data Structures | bitfield, deque work queue, hash maps for peers/files, tombstones |

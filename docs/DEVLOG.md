@@ -238,6 +238,28 @@ scripts/demo_local.sh -i          # you drive peer C
 
 ---
 
+## Step 10 — TCP only: the UDP discovery is replaced by a TCP sweep
+
+All UDP code is gone (multicast group, subnet broadcast, the `P2PD`
+datagram format, `IP_PKTINFO` / `IP_RECVDSTADDR` in `platform.*`). Every
+discovery message now travels over TCP to the peer's own port.
+- **Broadcast → TCP sweep.** TCP cannot broadcast, so a peer probes every host
+  of its local subnet(s) (each narrowed to a /24) and 127.0.0.1 on the peer
+  port range (`--scan-ports`, default 6881-6890): up to 256 non-blocking
+  connects at once, one `poll()`, 300 ms per batch. Each hit gets a
+  PEERS_REQ; the request also tells the swept peer about us (mutual
+  discovery). At start, then every 30 s. Multicast is gone too: the sweep
+  covers both.
+- **Keep-alive:** TCP HELLO to every known peer every 3 s (was: UDP HELLO).
+- **BYE:** new TCP message `[8][peer_id][tcp_port]`, sent once to every known
+  peer on quit, accepted only from the peer's IP.
+- CLI: `--discovery-port`, `--no-multicast`, `--no-broadcast` removed;
+  `--scan-ports FIRST-LAST` and `--no-sweep` added. "found via" is now
+  `sweep` or `connect`.
+- Tests: `test_discovery` rewritten (table, BYE, probe, a real 3-peer sweep on
+  127.0.0.1); `test_network` / `test_catalog` use the sweep / `--no-sweep`.
+  Tests only sweep 127.0.0.1, never the real LAN.
+
 ## Git history (the user commits; commands given after each step)
 
 Branch: `feat/cpp-raw-sockets` on `github.com/Mjnishere/p2p-filesharing-miniproject`.

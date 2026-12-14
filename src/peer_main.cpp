@@ -1,14 +1,14 @@
 // peer: shares files and downloads them from other peers, with a small
 // command prompt. Seeding keeps running in the background while you type.
 //
-// Usage: peer [--port N] [--dir FOLDER] [--iface NAME|IP] [--discovery-port N]
-//             [--connect IP:PORT]... [--no-multicast] [--no-broadcast]
-//             [--tracker HOST:PORT]
-//   Default: find peers automatically with UDP multicast (239.255.42.99:9099)
-//   and subnet broadcast (e.g. 192.168.1.255:9099) at the same time.
-//   --connect asks a known peer for its peer list (works when multicast and
-//   broadcast are both blocked); may be given several times.
-//   --no-multicast / --no-broadcast switch one channel off (to test fallbacks).
+// Usage: peer [--port N] [--dir FOLDER] [--iface NAME|IP] [--scan-ports FIRST-LAST]
+//             [--connect IP:PORT]... [--no-sweep] [--tracker HOST:PORT]
+//   Default: find peers automatically with a TCP sweep: every host of the
+//   local subnet(s) and 127.0.0.1 is probed on the peer ports 6881-6890
+//   (--scan-ports changes the range; give every peer a port inside it).
+//   --connect asks a known peer for its peer list (for peers on other
+//   subnets or outside the scanned ports); may be given several times.
+//   --no-sweep switches the sweep off (only --connect / gossip then).
 //   --tracker switches to the old tracker mode instead (before/after demo).
 //   --iface picks the network interface (e.g. eth0, en0, or an IP address)
 //   on machines with several.
@@ -104,7 +104,7 @@ void print_help() {
         "                           (includes peers you never talked to; no network round)\n"
         "  fetch <name or file_id>  download a file found in the catalog (then seed it)\n"
         "  peers                    known peers, and how each was found\n"
-        "  connect <ip:port>        ask that peer for its peer list (when multicast/broadcast are blocked)\n"
+        "  connect <ip:port>        ask that peer for its peer list (other subnet / not found by the sweep)\n"
         "  help                     this message\n"
         "  quit                     stop seeding and exit");
 }
@@ -196,15 +196,24 @@ int main(int argc, char** argv) {
         else if (a == "--dir" && i + 1 < argc) cfg.folder = argv[++i];
         else if (a == "--tracker" && i + 1 < argc) cfg.tracker = p2p::parse_tracker_address(argv[++i]);
         else if (a == "--iface" && i + 1 < argc) cfg.discovery.iface = argv[++i];
-        else if (a == "--discovery-port" && i + 1 < argc)
-            cfg.discovery.port = static_cast<std::uint16_t>(std::atoi(argv[++i]));
+        else if (a == "--scan-ports" && i + 1 < argc) {
+            const std::string r = argv[++i];
+            const auto dash = r.find('-');
+            const int first = std::atoi(r.substr(0, dash).c_str());
+            const int last = dash == std::string::npos ? first : std::atoi(r.substr(dash + 1).c_str());
+            if (first <= 0 || last < first || last > 65535) {
+                std::cerr << "bad --scan-ports \"" << r << "\" (expected FIRST-LAST, e.g. 6881-6890)\n";
+                return 1;
+            }
+            cfg.discovery.scan_port_first = static_cast<std::uint16_t>(first);
+            cfg.discovery.scan_port_last = static_cast<std::uint16_t>(last);
+        }
         else if (a == "--connect" && i + 1 < argc) cfg.connect.push_back(argv[++i]);
-        else if (a == "--no-multicast") cfg.discovery.multicast = false;
-        else if (a == "--no-broadcast") cfg.discovery.broadcast = false;
+        else if (a == "--no-sweep") cfg.discovery.sweep = false;
         else {
             std::cerr << "Usage: " << argv[0]
-                      << " [--port N] [--dir FOLDER] [--iface NAME|IP] [--discovery-port N]\n"
-                         "            [--connect IP:PORT]... [--no-multicast] [--no-broadcast] [--tracker HOST:PORT]\n";
+                      << " [--port N] [--dir FOLDER] [--iface NAME|IP] [--scan-ports FIRST-LAST]\n"
+                         "            [--connect IP:PORT]... [--no-sweep] [--tracker HOST:PORT]\n";
             return 1;
         }
     }
@@ -221,13 +230,15 @@ int main(int argc, char** argv) {
         if (cfg.tracker) {
             mode = "tracker " + cfg.tracker->host + ":" + std::to_string(cfg.tracker->port);
         } else {
-            const std::string port = ":" + std::to_string(cfg.discovery.port);
-            std::string bcast;
-            for (const auto& b : peer.broadcast_targets()) bcast += (bcast.empty() ? "" : ", ") + b + port;
-            mode = "discovery: multicast " + (cfg.discovery.multicast ? cfg.discovery.group + port : "OFF") +
-                   ", broadcast " +
-                   (!cfg.discovery.broadcast ? "OFF" : bcast.empty() ? "(no broadcast-capable interface)" : bcast) +
-                   (cfg.discovery.iface.empty() ? "" : ", on " + cfg.discovery.iface);
+            const auto hosts = peer.sweep_targets();
+            const std::string ports = std::to_string(cfg.discovery.scan_port_first) + "-" +
+                                      std::to_string(cfg.discovery.scan_port_last);
+            mode = !cfg.discovery.sweep
+                       ? std::string("discovery: TCP sweep OFF (connect/gossip only)")
+                       : "discovery: TCP sweep of " + std::to_string(hosts.size()) + " host(s) (" +
+                             (hosts.size() > 1 ? hosts[1] + " .. " + hosts.back() + " and " : "") + "127.0.0.1)" +
+                             " on ports " + ports;
+            if (!cfg.discovery.iface.empty()) mode += ", on " + cfg.discovery.iface;
         }
         out("Peer " + peer.peer_id() + " on port " + std::to_string(peer.port()) + ", sharing " +
             std::to_string(peer.local_files().size()) + " file(s) from " + cfg.folder.string() + ", " + mode);

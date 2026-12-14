@@ -1,15 +1,13 @@
-// Discovery: packet validation, the peer table with a fake clock (duplicates,
-// gossip ages, tombstones), PEERS reply encoding, and real UDP multicast and
-// broadcast between several Discovery instances on this machine.
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
+// Discovery: the peer table with a fake clock (duplicates, gossip ages,
+// tombstones, BYE), PEERS reply encoding, the TCP probe, and a real TCP
+// sweep between several Discovery instances on this machine.
 #include <unistd.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -17,73 +15,33 @@
 
 #include "check.hpp"
 #include "p2p/discovery.hpp"
+#include "p2p/framing.hpp"
+#include "p2p/socket.hpp"
+#include "p2p/tcp_service.hpp"
 #include "p2p/wire.hpp"
 
 using namespace p2p;
 using namespace std::chrono_literals;
 using Kind = DiscoveryEvent::Kind;
 
-static std::string hello(const std::string& id, std::uint16_t port) {
-    return encode_discovery_packet({DiscoveryType::Hello, id, port});
-}
-static std::string bye(const std::string& id, std::uint16_t port) {
-    return encode_discovery_packet({DiscoveryType::Bye, id, port});
-}
-
-static void test_packet_round_trip() {
-    DiscoveryPacket p;
-    CHECK(decode_discovery_packet(hello("abc123", 7001), p));
-    CHECK(p.type == DiscoveryType::Hello && p.peer_id == "abc123" && p.tcp_port == 7001);
-    CHECK(decode_discovery_packet(bye("abc123", 7001), p) && p.type == DiscoveryType::Bye);
-    CHECK(hello("abc123", 7001).substr(0, 6) == std::string("P2PD\x01\x01", 6));
-}
-
-static void test_malformed_packets() {
-    PeerTable t("me", 10s);
-    const auto now = DiscoveryClock::now();
-    const std::string good = hello("peerB", 7002);
-
-    std::string wrong_version = good;  wrong_version[4] = 2;
-    std::string wrong_type = good;     wrong_type[5] = 9;
-    std::string wrong_magic = good;    wrong_magic[0] = 'X';
-    std::string zero_port = hello("peerB", 1);
-    zero_port[zero_port.size() - 1] = 0;
-    ByteWriter lying;  // string length says 50, only 5 bytes follow
-    for (char c : std::string("P2PD\x01\x01", 6)) lying.u8(static_cast<std::uint8_t>(c));
-    lying.u16(50);
-    const std::vector<std::string> bad = {
-        "",
-        "hello world",
-        wrong_magic,
-        wrong_version,
-        wrong_type,
-        good.substr(0, good.size() - 1),             // truncated
-        good + "x",                                  // extra byte
-        zero_port,                                   // port 0
-        hello("", 7002),                             // empty peer id
-        hello(std::string(65, 'a'), 7002),           // peer id too long
-        hello("bad id", 7002),                       // space in id
-        hello("evil\nid", 7002),                     // newline in id
-        lying.data() + "abcde",
-        std::string(1000, '\x01'),                   // oversized
-    };
-    for (const std::string& pkt : bad) CHECK(!t.on_packet(pkt, "10.0.0.2", now).has_value());
-    CHECK(t.malformed() == bad.size());
-    CHECK(t.peers().empty());  // none of them added a peer
-}
-
 static void test_table_with_fake_clock() {
     PeerTable t("me", 10s);
     const auto t0 = DiscoveryClock::now();
 
-    // Our own HELLO (looped back by IP_MULTICAST_LOOP) is ignored.
-    CHECK(!t.on_packet(hello("me", 7000), "10.0.0.1", t0).has_value());
+    // Ourselves (a sweep can reach our own port) and invalid input are ignored.
+    CHECK(!t.on_contact("me", "10.0.0.1", 7000, t0, FoundVia::Sweep).has_value());
+    CHECK(!t.on_contact("bad id", "10.0.0.9", 7009, t0).has_value());
+    CHECK(!t.on_contact(std::string(65, 'a'), "10.0.0.9", 7009, t0).has_value());
+    CHECK(!t.on_contact("evil\nid", "10.0.0.9", 7009, t0).has_value());
+    CHECK(!t.on_contact("B", "not-an-ip", 7002, t0).has_value());
+    CHECK(!t.on_contact("B", "10.0.0.2", 0, t0).has_value());
     CHECK(t.peers().empty());
 
-    auto e = t.on_packet(hello("B", 7002), "10.0.0.2", t0);
-    CHECK(e && e->kind == Kind::Discovered && e->peer.ip == "10.0.0.2" && e->peer.tcp_port == 7002);
-    CHECK(!t.on_packet(hello("B", 7002), "10.0.0.2", t0 + 3s).has_value());  // refresh: no event
-    t.on_packet(hello("C", 7003), "10.0.0.3", t0);
+    auto e = t.on_contact("B", "10.0.0.2", 7002, t0, FoundVia::Sweep);
+    CHECK(e && e->kind == Kind::Discovered && e->peer.ip == "10.0.0.2" && e->peer.tcp_port == 7002 &&
+          e->peer.via == FoundVia::Sweep);
+    CHECK(!t.on_contact("B", "10.0.0.2", 7002, t0 + 3s).has_value());  // refresh: no event
+    t.on_contact("C", "10.0.0.3", 7003, t0, FoundVia::Sweep);
 
     // Timeout: B was last seen at t0+3 s, C at t0.
     CHECK(t.expire(t0 + 9s).empty());
@@ -95,46 +53,38 @@ static void test_table_with_fake_clock() {
     CHECK(t.peers().empty());
 
     // BYE drops a peer at once, but only from the peer's own IP.
-    t.on_packet(hello("D", 7004), "10.0.0.4", t0 + 20s);
-    CHECK(!t.on_packet(bye("D", 7004), "10.0.0.66", t0 + 21s).has_value());  // spoofed
+    t.on_contact("D", "10.0.0.4", 7004, t0 + 20s);
+    CHECK(!t.on_bye("D", "10.0.0.66", t0 + 21s).has_value());  // spoofed
     CHECK(t.peers().size() == 1);
-    e = t.on_packet(bye("D", 7004), "10.0.0.4", t0 + 21s);
+    e = t.on_bye("D", "10.0.0.4", t0 + 21s);
     CHECK(e && e->kind == Kind::Left && e->peer.peer_id == "D");
     CHECK(t.peers().empty());
-    CHECK(!t.on_packet(bye("D", 7004), "10.0.0.4", t0 + 21s).has_value());  // duplicate BYE: ignored
+    CHECK(!t.on_bye("D", "10.0.0.4", t0 + 21s).has_value());  // duplicate BYE: ignored
 
     // A peer that restarts its server on another port is updated, not duplicated.
-    t.on_packet(hello("E", 7005), "10.0.0.5", t0 + 30s);
-    t.on_packet(hello("E", 8005), "10.0.0.5", t0 + 31s);
+    t.on_contact("E", "10.0.0.5", 7005, t0 + 30s);
+    t.on_contact("E", "10.0.0.5", 8005, t0 + 31s);
     CHECK(t.peers().size() == 1 && t.peers()[0].tcp_port == 8005);
 }
 
-static void test_duplicate_hellos() {
-    // The same HELLO arrives twice: once by multicast, once by broadcast
-    // (and the broadcast copy may come from another local interface's IP).
+static void test_duplicate_contacts() {
+    // A peer on this machine answers the sweep twice: on 127.0.0.1 and on
+    // our LAN address. Still one peer, and its address does not flip.
     PeerTable t("me", 10s);
     const auto t0 = DiscoveryClock::now();
-    auto e = t.on_packet(hello("B", 7002), "10.0.0.2", t0, FoundVia::Multicast);
-    CHECK(e && e->kind == Kind::Discovered && e->peer.via == FoundVia::Multicast);
-    CHECK(!t.on_packet(hello("B", 7002), "10.0.0.2", t0, FoundVia::Broadcast).has_value());
-    CHECK(!t.on_packet(hello("B", 7002), "172.17.0.1", t0 + 1ms, FoundVia::Broadcast).has_value());
-    CHECK(t.peers().size() == 1);
-    CHECK(t.peers()[0].ip == "10.0.0.2");  // address kept from the channel it was found on
-    CHECK(t.peers()[0].via == FoundVia::Multicast);
+    auto e = t.on_contact("B", "127.0.0.1", 7002, t0, FoundVia::Sweep);
+    CHECK(e && e->kind == Kind::Discovered);
+    CHECK(!t.on_contact("B", "192.168.1.5", 7002, t0 + 1ms, FoundVia::Sweep).has_value());
+    CHECK(t.peers().size() == 1 && t.peers()[0].ip == "127.0.0.1");
+    CHECK(t.peers()[0].via == FoundVia::Sweep);
+    // A BYE from the address of its last direct contact is accepted too.
+    CHECK(t.on_bye("B", "192.168.1.5", t0 + 2s).has_value());
+    CHECK(t.peers().empty());
 
-    // Found by broadcast first: the multicast copy is the duplicate.
-    e = t.on_packet(hello("C", 7003), "10.0.0.3", t0, FoundVia::Broadcast);
-    CHECK(e && e->peer.via == FoundVia::Broadcast);
-    CHECK(!t.on_packet(hello("C", 7003), "10.0.0.3", t0, FoundVia::Multicast).has_value());
-    // ...and over TCP too (a keep-alive HELLO): still one peer, no event.
-    CHECK(!t.on_contact("C", "127.0.0.1", 7003, t0).has_value());
-    CHECK(t.peers().size() == 2);
-
-    // Both BYE copies: the first removes it, the second is ignored.
-    e = t.on_packet(bye("B", 7002), "10.0.0.2", t0 + 2s, FoundVia::Multicast);
-    CHECK(e && e->kind == Kind::Left);
-    CHECK(!t.on_packet(bye("B", 7002), "10.0.0.2", t0 + 2s, FoundVia::Broadcast).has_value());
-    CHECK(t.peers().size() == 1);
+    // The peer's own message (HELLO / PEERS_REQ) does update the address.
+    t.on_contact("C", "10.0.0.3", 7003, t0, FoundVia::Sweep);
+    CHECK(!t.on_contact("C", "10.0.0.33", 7003, t0 + 1s).has_value());
+    CHECK(t.peers().size() == 1 && t.peers()[0].ip == "10.0.0.33" && t.peers()[0].via == FoundVia::Sweep);
 }
 
 static void test_gossip_ages() {
@@ -189,8 +139,8 @@ static void test_gossip_ages() {
     for (const auto& x : g) CHECK(x.age_ms <= 3000);
 
     // BYE drops A; gossip from before the BYE can't bring it back.
-    t.on_packet(hello("A", 7001), "192.168.1.7", t0 + 9s, FoundVia::Multicast);
-    CHECK(t.on_packet(bye("A", 7001), "192.168.1.7", t0 + 9500ms, FoundVia::Multicast).has_value());
+    t.on_contact("A", "192.168.1.7", 7001, t0 + 9s);
+    CHECK(t.on_bye("A", "192.168.1.7", t0 + 9500ms).has_value());
     CHECK(t.on_gossip({{"A", "192.168.1.7", 7001, 1000}}, "B", t0 + 10s).empty());
 }
 
@@ -201,6 +151,7 @@ static void test_peers_reply_encoding() {
           out[1].age_ms == 4321);
     CHECK(encode_peers_request("abc", 7000).substr(0, 1) == std::string(1, '\x04'));
     CHECK(encode_tcp_hello("abc", 7000).substr(0, 1) == std::string(1, '\x05'));
+    CHECK(encode_tcp_bye("abc", 7000).substr(0, 1) == std::string(1, '\x08'));
 
     auto with = [](const GossipEntry& e) { return encode_peers_reply({e}); };
     const std::string good = with({"B", "10.0.0.2", 7002, 0});
@@ -221,11 +172,32 @@ static void test_resolve_interface() {
     CHECK(resolve_interface_address("192.168.7.9") == "192.168.7.9");
     CHECK(resolve_interface_address("lo") == "127.0.0.1" || resolve_interface_address("lo0") == "127.0.0.1");
     CHECK_THROWS(std::runtime_error, resolve_interface_address("no-such-iface0"));
-    for (const auto& b : broadcast_addresses()) CHECK(b.substr(0, 4) != "127.");
-    CHECK(broadcast_addresses("no-such-iface0").empty());
+
+    const auto hosts = sweep_hosts();
+    CHECK(!hosts.empty() && hosts[0] == "127.0.0.1");  // this machine always first
+    CHECK(hosts.size() <= kMaxSweepHosts);
+    for (std::size_t i = 1; i < hosts.size(); ++i) {
+        CHECK(hosts[i].substr(0, 4) != "127.");
+        CHECK(hosts[i].substr(hosts[i].size() - 4) != ".255");  // no broadcast address
+    }
+    CHECK(sweep_hosts("no-such-iface0").size() == 1);  // only 127.0.0.1
 }
 
-// ---------- real multicast on this machine ----------
+static void test_probe_tcp() {
+    Socket a = tcp_listen(0), b = tcp_listen(0);
+    std::uint16_t closed;
+    { Socket c = tcp_listen(0); closed = local_port(c); }
+    const std::uint16_t pa = local_port(a), pb = local_port(b);
+    const auto open = probe_tcp({{"127.0.0.1", pa}, {"127.0.0.1", closed}, {"bogus", pa}, {"127.0.0.1", pb}},
+                                300ms, 2);
+    CHECK(open.size() == 2 && open[0].second == pa && open[1].second == pb);
+    // A host that never answers costs one timeout per batch, not more.
+    const auto t = std::chrono::steady_clock::now();
+    probe_tcp({{"10.255.255.1", 1}, {"10.255.255.2", 1}, {"10.255.255.3", 1}}, 200ms, 8);
+    CHECK(std::chrono::steady_clock::now() - t < 1s);
+}
+
+// ---------- a real TCP sweep on this machine ----------
 
 // Collects events from a Discovery's background thread.
 struct Recorder {
@@ -250,6 +222,28 @@ struct Recorder {
     }
 };
 
+// A minimal peer: a TCP server whose only job is answering discovery.
+struct Node {
+    Recorder rec;
+    TcpService service;
+    std::unique_ptr<Discovery> disc;
+    Node(const DiscoveryConfig& cfg, const std::string& id, std::uint16_t port) {
+        disc = std::make_unique<Discovery>(cfg, id, port, std::ref(rec));  // before the server accepts
+        service.start(port, [this](const Socket& conn) {
+            const std::string from = remote_ip(conn), local = local_ip(conn);
+            std::string req;
+            while (recv_message(conn, req)) {
+                auto reply = disc->handle_tcp(req, from, local);
+                send_message(conn, reply ? *reply : std::string("\x03", 1));
+            }
+        });
+    }
+    ~Node() {
+        disc->stop(false);
+        service.stop();
+    }
+};
+
 static bool wait_until(const std::function<bool()>& cond, std::chrono::milliseconds limit) {
     const auto end = std::chrono::steady_clock::now() + limit;
     while (std::chrono::steady_clock::now() < end) {
@@ -259,112 +253,80 @@ static bool wait_until(const std::function<bool()>& cond, std::chrono::milliseco
     return cond();
 }
 
-static void test_real_multicast() {
+static void test_real_sweep() {
+    // Three peers on 127.0.0.1, ports base..base+2; the sweep probes
+    // base..base+3, so one probed port has nobody behind it.
+    const auto base = static_cast<std::uint16_t>(30000 + ::getpid() % 20000);
     DiscoveryConfig cfg;
-    cfg.port = static_cast<std::uint16_t>(20000 + ::getpid() % 20000);  // don't disturb a running demo
+    cfg.scan_port_first = base;
+    cfg.scan_port_last = static_cast<std::uint16_t>(base + 3);
+    cfg.sweep_hosts = {"127.0.0.1"};  // don't probe the real LAN from a test
     cfg.hello_interval = 200ms;
     cfg.peer_timeout = 1000ms;
+    cfg.sweep_interval = 60s;  // one sweep at start is all it takes
 
-    Recorder ra, rb, rc;
-    Discovery a(cfg, "peerA", 7001, std::ref(ra));
-    Discovery b(cfg, "peerB", 7002, std::ref(rb));
-    Discovery c(cfg, "peerC", 7003, std::ref(rc));
+    std::unique_ptr<Node> a, b, c;
     try {
-        a.start();
+        a = std::make_unique<Node>(cfg, "peerA", base);
+        b = std::make_unique<Node>(cfg, "peerB", static_cast<std::uint16_t>(base + 1));
+        c = std::make_unique<Node>(cfg, "peerC", static_cast<std::uint16_t>(base + 2));
     } catch (const std::exception& e) {
-        std::cout << "SKIPPED real multicast tests: " << e.what() << "\n";
+        std::cout << "SKIPPED real sweep test: " << e.what() << "\n";
         return;
     }
-    b.start();
-    c.start();
+    a->disc->start();
+    b->disc->start();
+    c->disc->start();
+    CHECK(a->disc->sweep_targets().size() == 1);
 
-    // Discovery: three peers sharing UDP port cfg.port on one machine
-    // (SO_REUSEPORT) all see each other (IP_MULTICAST_LOOP).
-    CHECK(wait_until([&] { return a.peers().size() == 2 && b.peers().size() == 2 && c.peers().size() == 2; }, 3s));
-    CHECK(ra.saw(Kind::Discovered, "peerB") && ra.saw(Kind::Discovered, "peerC"));
-    // Every HELLO is sent by multicast AND broadcast, many times over: still
-    // exactly one "discovered" event per peer.
-    std::this_thread::sleep_for(600ms);
-    CHECK(ra.count(Kind::Discovered, "peerB") == 1 && ra.count(Kind::Discovered, "peerC") == 1);
-    CHECK(rb.count(Kind::Discovered, "peerA") == 1 && rc.count(Kind::Discovered, "peerA") == 1);
-    for (const auto& p : a.peers()) CHECK(p.peer_id != "peerA");  // never ourselves
-    const auto bs = a.peers();
-    CHECK(!bs.empty() && bs[0].tcp_port >= 7002);
+    // Everyone finds everyone: by its own sweep, or because a sweeper's
+    // PEERS_REQ told it about the sweeper.
+    CHECK(wait_until([&] {
+        return a->disc->peers().size() == 2 && b->disc->peers().size() == 2 && c->disc->peers().size() == 2;
+    }, 3s));
+    std::this_thread::sleep_for(600ms);  // several keep-alive rounds later: no duplicates
+    CHECK(a->rec.count(Kind::Discovered, "peerB") == 1 && a->rec.count(Kind::Discovered, "peerC") == 1);
+    CHECK(b->rec.count(Kind::Discovered, "peerA") == 1 && c->rec.count(Kind::Discovered, "peerA") == 1);
+    for (const auto& p : a->disc->peers()) CHECK(p.peer_id != "peerA" && p.ip == "127.0.0.1");
+    // The last peer to sweep found the others by sweep.
+    CHECK(c->rec.saw_via("peerA", FoundVia::Sweep) || c->rec.saw_via("peerA", FoundVia::Connect));
 
-    // BYE: B quits cleanly, A drops it at once (well before the 1 s timeout).
-    const auto before_bye = std::chrono::steady_clock::now();
-    b.stop();
-    CHECK(wait_until([&] { return ra.saw(Kind::Left, "peerB"); }, 2s));
-    CHECK(std::chrono::steady_clock::now() - before_bye < 800ms);
+    // A second sweep skips known peers and finds nothing new.
+    CHECK(a->disc->sweep_once() == 0);
 
-    // Malformed packet straight onto the group: counted and ignored.
+    // Malformed discovery message over TCP: counted, refused, no peer added.
     {
-        const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-        sockaddr_in to{};
-        to.sin_family = AF_INET;
-        ::inet_pton(AF_INET, cfg.group.c_str(), &to.sin_addr);
-        to.sin_port = htons(cfg.port);
-        const unsigned char loop = 1;
-        ::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
-        const std::string junk = "P2PD\x09garbage";
-        ::sendto(fd, junk.data(), junk.size(), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
-        ::close(fd);
+        Socket s = tcp_connect("127.0.0.1", base, 1000);
+        send_message(s, std::string("\x05\x00\x09garbage", 10));
+        std::string reply;
+        CHECK(recv_message(s, reply) && !reply.empty() && reply[0] == 3);
     }
-    CHECK(wait_until([&] { return a.malformed_packets() >= 1; }, 2s));
-    CHECK(a.peers().size() == 1);  // still just C
+    CHECK(a->disc->malformed_messages() == 1);
+    CHECK(a->disc->peers().size() == 2);
+
+    // BYE over TCP: B quits cleanly, A and C drop it at once (well before the 1 s timeout).
+    const auto before_bye = std::chrono::steady_clock::now();
+    b->disc->stop();
+    CHECK(wait_until([&] { return a->rec.saw(Kind::Left, "peerB") && c->rec.saw(Kind::Left, "peerB"); }, 2s));
+    CHECK(std::chrono::steady_clock::now() - before_bye < 800ms);
+    b.reset();
 
     // Timeout: C "crashes" (no BYE); A drops it after ~1 s of silence.
-    c.stop(/*send_bye=*/false);
-    CHECK(!ra.saw(Kind::Left, "peerC"));
-    CHECK(wait_until([&] { return ra.saw(Kind::TimedOut, "peerC"); }, 3s));
-    CHECK(a.peers().empty());
-    a.stop();
-}
-
-static void test_real_broadcast() {
-    // Multicast switched OFF: peers must find each other by subnet broadcast alone.
-    if (broadcast_addresses().empty()) {
-        std::cout << "SKIPPED broadcast test: no broadcast-capable network interface\n";
-        return;
-    }
-    DiscoveryConfig cfg;
-    cfg.port = static_cast<std::uint16_t>(21000 + ::getpid() % 20000);
-    cfg.hello_interval = 200ms;
-    cfg.peer_timeout = 1000ms;
-    cfg.multicast = false;
-
-    Recorder ra, rb, rc;
-    Discovery a(cfg, "bcastA", 7001, std::ref(ra));
-    Discovery b(cfg, "bcastB", 7002, std::ref(rb));
-    Discovery c(cfg, "bcastC", 7003, std::ref(rc));
-    a.start();
-    b.start();
-    c.start();
-    CHECK(!a.broadcast_targets().empty());
-    CHECK(wait_until([&] { return a.peers().size() == 2 && b.peers().size() == 2 && c.peers().size() == 2; }, 3s));
-    CHECK(ra.saw_via("bcastB", FoundVia::Broadcast) && ra.saw_via("bcastC", FoundVia::Broadcast));
-    CHECK(rb.saw_via("bcastA", FoundVia::Broadcast));
-    for (const auto& p : a.peers()) CHECK(p.via == FoundVia::Broadcast);
-
-    // BYE by broadcast: dropped at once.
-    const auto t = std::chrono::steady_clock::now();
-    b.stop();
-    CHECK(wait_until([&] { return ra.saw(Kind::Left, "bcastB") && rc.saw(Kind::Left, "bcastB"); }, 2s));
-    CHECK(std::chrono::steady_clock::now() - t < 800ms);
-    a.stop();
-    c.stop();
+    c->disc->stop(/*send_bye=*/false);
+    c->service.stop();
+    CHECK(!a->rec.saw(Kind::Left, "peerC"));
+    CHECK(wait_until([&] { return a->rec.saw(Kind::TimedOut, "peerC"); }, 3s));
+    CHECK(a->disc->peers().empty());
 }
 
 int main() {
-    test_packet_round_trip();
-    test_malformed_packets();
     test_table_with_fake_clock();
-    test_duplicate_hellos();
+    test_duplicate_contacts();
     test_gossip_ages();
     test_peers_reply_encoding();
     test_resolve_interface();
-    test_real_multicast();
-    test_real_broadcast();
+    test_probe_tcp();
+    test_real_sweep();
     if (g_failures == 0) std::cout << "All discovery tests passed\n";
     return g_failures == 0 ? 0 : 1;
 }

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # demo_local.sh: 3 peers on this machine, each with its own port and folder.
 #
-#   scripts/demo_local.sh             AFTER: peers find each other by UDP
-#                                     multicast. No tracker process at all.
+#   scripts/demo_local.sh             AFTER: peers find each other by a TCP
+#                                     sweep. No tracker process at all.
 #   scripts/demo_local.sh --tracker   BEFORE: the old way, with a tracker.
 #   add -i                            you drive peer C at a prompt.
 #
@@ -10,7 +10,7 @@
 # and B in parallel, A quits and the others drop it at once. Every copy's
 # SHA-256 is checked, then everything is stopped.
 #
-# Ports can be changed: PORT_A=8001 DISCOVERY_PORT=9199 scripts/demo_local.sh
+# Ports can be changed: PORT_A=8001 PORT_B=8002 PORT_C=8003 scripts/demo_local.sh
 # Works with Linux bash and the bash 3.2 that ships with macOS.
 
 set -euo pipefail
@@ -20,7 +20,6 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/build"
 DEMO="${TMPDIR:-/tmp}/p2p-demo"
 TRACKER_PORT="${TRACKER_PORT:-6969}"
-DISCOVERY_PORT="${DISCOVERY_PORT:-9099}"
 PORT_A="${PORT_A:-7001}"
 PORT_B="${PORT_B:-7002}"
 PORT_C="${PORT_C:-7003}"
@@ -73,8 +72,14 @@ if [ "$USE_TRACKER" = 1 ]; then
     MODE_ARGS=(--tracker "127.0.0.1:$TRACKER_PORT")
     MODE_NAME="BEFORE: tracker on port $TRACKER_PORT"
 else
-    MODE_ARGS=(--discovery-port "$DISCOVERY_PORT")
-    MODE_NAME="AFTER: multicast discovery on 239.255.42.99:$DISCOVERY_PORT, no tracker"
+    # The sweep probes every port from the lowest to the highest peer port.
+    LO=$PORT_A; HI=$PORT_A
+    for p in "$PORT_B" "$PORT_C"; do
+        [ "$p" -lt "$LO" ] && LO=$p
+        [ "$p" -gt "$HI" ] && HI=$p
+    done
+    MODE_ARGS=(--scan-ports "$LO-$HI")
+    MODE_NAME="AFTER: TCP sweep discovery on ports $LO-$HI, no tracker"
 fi
 
 step "Building"
@@ -158,7 +163,7 @@ if [ "$USE_TRACKER" = 1 ]; then
     cmd 3 "quit"
     wait_for "$DEMO/tracker.log" "LEAVE from"
 else
-    step "Peer A quits: it multicasts BYE, so B and C drop it immediately"
+    step "Peer A quits: it sends a TCP BYE to B and C, so they drop it immediately"
     cmd 3 "quit"
     wait_for "$DEMO/peerC.log" "left (BYE)"
     grep "left (BYE)" "$DEMO/peerB.log" "$DEMO/peerC.log" || true

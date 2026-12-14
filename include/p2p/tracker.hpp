@@ -1,8 +1,8 @@
 #pragma once
-// OPTIONAL (legacy): peers now find each other with UDP multicast
+// OPTIONAL (legacy): peers now find each other with TCP discovery
 // (discovery.hpp) by default. The tracker is kept as an alternative mode
 // (`peer --tracker HOST:PORT`) to compare "before" and "after", and for
-// networks where multicast is blocked. See docs/PROTOCOL.md.
+// networks where the TCP sweep cannot reach other peers. See docs/PROTOCOL.md.
 //
 // A tracker is a central "phone book": peers tell it which files they have
 // (announce), and other peers ask it who has a given file (lookup). The
